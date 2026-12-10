@@ -99,6 +99,13 @@ impl TDPDevices {
             Self::Intel(dev) => dev.power_profiles_available().await,
         }
     }
+
+    pub async fn reapply(&mut self) -> TDPResult<()> {
+        match self {
+            Self::Amd(dev) => dev.reapply().await,
+            Self::Intel(dev) => dev.reapply().await,
+        }
+    }
 }
 
 pub enum GPUDevices {

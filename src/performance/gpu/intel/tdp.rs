@@ -12,6 +12,8 @@ pub struct Tdp {
     //pub path: String,
     hardware: Option<Hardware>,
     base_path: Option<PathBuf>,
+    requested_tdp: Option<f64>,
+    requested_boost: Option<f64>,
 }
 
 impl HardwareAccess for Tdp {
@@ -75,6 +77,8 @@ impl Tdp {
         Tdp {
             hardware,
             base_path,
+            requested_tdp: None,
+            requested_boost: None,
         }
     }
 }
@@ -124,12 +128,13 @@ impl TDPDevice for Tdp {
         let file = OpenOptions::new().write(true).open(path);
 
         // Convert the value to a writable string
-        let value = format!("{}", value * 1000000.0);
+        let limit = format!("{}", value * 1000000.0);
 
         // Write the value
         file.map_err(|err| TDPError::FailedOperation(err.to_string()))?
-            .write_all(value.as_bytes())
+            .write_all(limit.as_bytes())
             .map_err(|err| TDPError::IOError(err.to_string()))?;
+        self.requested_tdp = Some(value);
 
         // Update the boost value
         self.set_boost(boost).await
@@ -179,10 +184,27 @@ impl TDPDevice for Tdp {
         // Write the short tdp
         let path = base_path.join("constraint_1_power_limit_uw");
         let file = OpenOptions::new().write(true).open(path);
-        let value = format!("{}", short_tdp);
+        let limit = format!("{}", short_tdp);
         file.map_err(|err| TDPError::FailedOperation(err.to_string()))?
-            .write_all(value.as_bytes())
-            .map_err(|err| TDPError::IOError(err.to_string()))
+            .write_all(limit.as_bytes())
+            .map_err(|err| TDPError::IOError(err.to_string()))?;
+        self.requested_boost = Some(value);
+        Ok(())
+    }
+
+    async fn reapply(&mut self) -> TDPResult<()> {
+        let (Some(tdp), Some(boost)) = (self.requested_tdp, self.requested_boost) else {
+            return Ok(());
+        };
+        if self.tdp().await? == tdp && self.boost().await? == boost {
+            return Ok(());
+        }
+
+        log::info!(
+            "Package power limits changed externally, reapplying TDP {tdp} W, boost {boost} W"
+        );
+        self.set_tdp(tdp).await?;
+        self.set_boost(boost).await
     }
 
     async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {

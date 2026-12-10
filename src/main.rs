@@ -6,7 +6,10 @@ use zbus::Connection;
 
 use crate::constants::{BUS_NAME, CPU_PATH, GPU_PATH};
 use crate::dbus::gpu::{get_connectors, get_gpus, GPUBus};
-use crate::performance::{cpu::cpu_features, gpu::dbus};
+use crate::performance::{
+    cpu::cpu_features,
+    gpu::{dbus, power_supply},
+};
 
 mod constants;
 mod performance;
@@ -41,6 +44,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Discover all GPUs and Generate GPU objects to serve
     let mut gpu_obj_paths: Vec<String> = Vec::new();
+    let mut tdp_devices = Vec::new();
     for mut card in get_gpus().await {
         // Build the DBus object path for this card
         let gpu_name = card.name().await;
@@ -52,6 +56,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         match card.get_tdp_interface().await {
             Some(tdp) => {
                 log::debug!("Discovered TDP interface on card: {}", card_name);
+                tdp_devices.push(tdp.device());
                 connection.object_server().at(gpu_path.clone(), tdp).await?;
             }
             None => {
@@ -76,6 +81,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .object_server()
             .at(gpu_path.clone(), card)
             .await?;
+    }
+
+    if !tdp_devices.is_empty() {
+        tokio::spawn(async move {
+            if let Err(err) = power_supply::reapply_tdp_on_change(tdp_devices).await {
+                log::error!("Failed to watch power supply changes: {err}");
+            }
+        });
     }
 
     // Create a GPU Bus instance which allows card enumeration
