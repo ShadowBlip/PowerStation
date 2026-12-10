@@ -61,6 +61,13 @@ min_tdp = 5.0
 max_tdp = 28.0
 max_boost = 0.0
 
+# Acer
+[[models]]
+model_name = "Predator PA08-I51"
+min_tdp = 10.0
+max_tdp = 40.0
+max_boost = 25.0
+
 # ASUS
 [[models]]
 model_name = "ROG Ally RC71L_RC71L"
