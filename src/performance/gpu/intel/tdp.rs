@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::performance::gpu::{
+    acpi::platform_profile::set_platform_profile,
     platform::hardware::Hardware,
     tdp::{HardwareAccess, TDPDevice, TDPError, TDPResult},
 };
@@ -77,6 +78,34 @@ impl Tdp {
             base_path,
         }
     }
+
+    /// Selects the platform profile configured for the given TDP. Firmware that
+    /// applies its own power limits for a profile does so before the profile
+    /// write returns, so the TDP set afterwards takes effect.
+    fn apply_platform_profile(&self, tdp: f64) {
+        let Some(config) = self
+            .hardware
+            .as_ref()
+            .and_then(|h| h.platform_profile.as_ref())
+        else {
+            return;
+        };
+        let Some(entry) = config.profiles.iter().find(|p| tdp <= p.max_tdp) else {
+            return;
+        };
+        match set_platform_profile(&config.name, &entry.profile) {
+            Ok(true) => log::info!(
+                "Set platform profile {} to {} for TDP {tdp} W",
+                config.name,
+                entry.profile
+            ),
+            Ok(false) => (),
+            Err(TDPError::FeatureUnsupported) => {
+                log::debug!("Platform profile {} not found", config.name)
+            }
+            Err(e) => log::warn!("Failed to set platform profile {}: {e:?}", config.name),
+        }
+    }
 }
 
 impl TDPDevice for Tdp {
@@ -110,6 +139,7 @@ impl TDPDevice for Tdp {
             log::warn!("{}", err);
             return Err(TDPError::InvalidArgument(String::from(err)));
         }
+        self.apply_platform_profile(value);
 
         // Get the current boost value so the peak tdp can be set *boost*
         // distance away.

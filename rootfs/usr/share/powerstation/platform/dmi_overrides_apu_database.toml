@@ -68,6 +68,14 @@ min_tdp = 10.0
 max_tdp = 35.0
 max_boost = 25.0
 
+[models.platform_profile]
+name = "acer-ec"
+profiles = [
+    { max_tdp = 30.0, profile = "quiet" },
+    { max_tdp = 35.0, profile = "balanced" },
+    { max_tdp = 40.0, profile = "performance" },
+]
+
 # ASUS
 [[models]]
 model_name = "ROG Ally RC71L_RC71L"

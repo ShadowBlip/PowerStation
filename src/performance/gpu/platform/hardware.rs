@@ -1,4 +1,4 @@
-use crate::performance::gpu::platform::model_config::{Config, ModelConfig};
+use crate::performance::gpu::platform::model_config::{Config, ModelConfig, PlatformProfileConfig};
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -9,6 +9,7 @@ pub struct Hardware {
     pub min_tdp: f64,
     pub max_tdp: f64,
     pub max_boost: f64,
+    pub platform_profile: Option<PlatformProfileConfig>,
 }
 
 impl Hardware {
@@ -55,6 +56,7 @@ impl Hardware {
             min_tdp: 0.0,
             max_tdp: 0.0,
             max_boost: 0.0,
+            platform_profile: None,
         };
 
         // Get current model with two-level matching strategy
@@ -66,6 +68,7 @@ impl Hardware {
                 hardware.min_tdp = model.min_tdp;
                 hardware.max_tdp = model.max_tdp;
                 hardware.max_boost = model.max_boost;
+                hardware.platform_profile = model.platform_profile.clone();
                 log::info!(
                     "Applied configuration for model {}: min_tdp={}, max_tdp={}, max_boost={}",
                     model.model_name,
