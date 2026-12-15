@@ -73,7 +73,6 @@ name = "acer-ec"
 profiles = [
     { max_tdp = 30.0, profile = "quiet" },
     { max_tdp = 35.0, profile = "balanced" },
-    { max_tdp = 40.0, profile = "performance" },
 ]
 
 # ASUS
