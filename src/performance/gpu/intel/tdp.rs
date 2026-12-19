@@ -1,5 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::HashSet;
+use std::fs;
 use std::path::PathBuf;
 
 use crate::performance::gpu::{
@@ -7,11 +7,14 @@ use crate::performance::gpu::{
     tdp::{HardwareAccess, TDPDevice, TDPError, TDPResult},
 };
 
+const RAPL_MMIO_PATH: &str = "/sys/class/powercap/intel-rapl-mmio";
+const RAPL_MSR_PATH: &str = "/sys/class/powercap/intel-rapl";
+
 /// Implementation of TDP control for Intel GPUs
 pub struct Tdp {
     //pub path: String,
     hardware: Option<Hardware>,
-    base_path: Option<PathBuf>,
+    package_domains: HashSet<PathBuf>,
 }
 
 impl HardwareAccess for Tdp {
@@ -30,14 +33,11 @@ impl Tdp {
             None => None,
         };
 
-        // Discover the package domain path. Prefer the MMIO interface when it
-        // is available, matching Intel thermald's behavior. Some platforms
-        // expose different limits through the MMIO and MSR interfaces.
-        let mut base_path = None;
-        for rapl_path in [
-            "/sys/class/powercap/intel-rapl-mmio",
-            "/sys/class/powercap/intel-rapl",
-        ] {
+        // Discover the package domains. Some platforms set different PL1 and
+        // PL2 values through the MMIO and MSR interfaces, and the CPU enforces
+        // the lower of the two, so both have to be written.
+        let mut package_domains = HashSet::new();
+        for rapl_path in [RAPL_MMIO_PATH, RAPL_MSR_PATH] {
             let Ok(mut rapl_dir) = fs::read_dir(rapl_path) else {
                 continue;
             };
@@ -64,24 +64,52 @@ impl Tdp {
                     continue;
                 }
                 log::info!("Using Intel RAPL package domain: {:?}", domain_path);
-                base_path = Some(domain_path);
-                break;
-            }
-            if base_path.is_some() {
+                package_domains.insert(domain_path);
                 break;
             }
         }
 
         Tdp {
             hardware,
-            base_path,
+            package_domains,
+        }
+    }
+
+    /// The domain to read the current PL1 and PL2 values from: MMIO when it is
+    /// available, matching Intel thermald's behavior.
+    fn preferred_domain(&self) -> Option<&PathBuf> {
+        self.package_domains
+            .iter()
+            .find(|path| path.starts_with(RAPL_MMIO_PATH))
+            .or_else(|| self.package_domains.iter().next())
+    }
+
+    fn write_limit(&self, file_name: &str, value: &str) -> TDPResult<()> {
+        let mut written = false;
+        let mut error = None;
+        for domain in self.package_domains.iter() {
+            let path = domain.join(file_name);
+            match fs::write(&path, value) {
+                Ok(()) => written = true,
+                Err(err) => {
+                    log::warn!("Unable to write {}: {}", path.display(), err);
+                    error = Some(err);
+                }
+            }
+        }
+        if written {
+            return Ok(());
+        }
+        match error {
+            Some(err) => Err(err.into()),
+            None => Err(TDPError::FeatureUnsupported),
         }
     }
 }
 
 impl TDPDevice for Tdp {
     async fn tdp(&self) -> TDPResult<f64> {
-        let Some(base_path) = self.base_path.as_ref() else {
+        let Some(base_path) = self.preferred_domain() else {
             return Err(TDPError::FeatureUnsupported);
         };
         let path = base_path.join("constraint_0_power_limit_uw");
@@ -102,9 +130,9 @@ impl TDPDevice for Tdp {
     }
 
     async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
-        let Some(base_path) = self.base_path.as_ref() else {
+        if self.package_domains.is_empty() {
             return Err(TDPError::FeatureUnsupported);
-        };
+        }
         if value < 1.0 {
             let err = "Cowardly refusing to set TDP less than 1";
             log::warn!("{}", err);
@@ -119,24 +147,18 @@ impl TDPDevice for Tdp {
             boost = 0.0;
         }
 
-        // Open the sysfs file to write to
-        let path = base_path.join("constraint_0_power_limit_uw");
-        let file = OpenOptions::new().write(true).open(path);
-
         // Convert the value to a writable string
         let value = format!("{}", value * 1000000.0);
 
         // Write the value
-        file.map_err(|err| TDPError::FailedOperation(err.to_string()))?
-            .write_all(value.as_bytes())
-            .map_err(|err| TDPError::IOError(err.to_string()))?;
+        self.write_limit("constraint_0_power_limit_uw", &value)?;
 
         // Update the boost value
         self.set_boost(boost).await
     }
 
     async fn boost(&self) -> TDPResult<f64> {
-        let Some(base_path) = self.base_path.as_ref() else {
+        let Some(base_path) = self.preferred_domain() else {
             return Err(TDPError::FeatureUnsupported);
         };
         let path = base_path.join("constraint_1_power_limit_uw");
@@ -158,9 +180,9 @@ impl TDPDevice for Tdp {
     }
 
     async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        let Some(base_path) = self.base_path.as_ref() else {
+        if self.package_domains.is_empty() {
             return Err(TDPError::FeatureUnsupported);
-        };
+        }
         log::debug!("Setting Boost: {}", value);
         if value < 0.0 {
             let err = "Cowardly refusing to set TDP Boost less than 0";
@@ -177,12 +199,8 @@ impl TDPDevice for Tdp {
         };
 
         // Write the short tdp
-        let path = base_path.join("constraint_1_power_limit_uw");
-        let file = OpenOptions::new().write(true).open(path);
         let value = format!("{}", short_tdp);
-        file.map_err(|err| TDPError::FailedOperation(err.to_string()))?
-            .write_all(value.as_bytes())
-            .map_err(|err| TDPError::IOError(err.to_string()))
+        self.write_limit("constraint_1_power_limit_uw", &value)
     }
 
     async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
