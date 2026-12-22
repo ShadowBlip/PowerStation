@@ -1,0 +1,12 @@
+# Platform profile to select from the requested TDP. The model is matched like
+# the other databases. Every entry names a device in /sys/class/platform-profile
+# and, in ascending order of TDP, the profile to use up to each max_tdp:
+#
+# [[models]]
+# model_name = "Example Model"
+# device = "example-device"
+# profiles = [
+#     { max_tdp = 15.0, profile = "quiet" },
+#     { max_tdp = 30.0, profile = "balanced" },
+# ]
+models = []

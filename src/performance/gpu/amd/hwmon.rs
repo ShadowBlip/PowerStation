@@ -100,6 +100,7 @@ impl Hwmon {
             min_tdp: (min_value / TDP_SCALE),
             max_tdp: (max_value / TDP_SCALE),
             max_boost: 0.0,
+            platform_profile_override: None,
         };
 
         Some(hardware)

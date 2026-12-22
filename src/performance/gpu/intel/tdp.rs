@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::performance::gpu::{
+    acpi::platform_profile::set_device_profile,
     platform::hardware::Hardware,
     tdp::{HardwareAccess, TDPDevice, TDPError, TDPResult},
 };
@@ -84,6 +85,38 @@ impl Tdp {
             .or_else(|| self.package_domains.iter().next())
     }
 
+    /// Selects the platform profile configured for the given TDP. Firmware that
+    /// applies its own power limits for a profile does so before the profile
+    /// write returns, so the TDP set afterwards takes effect.
+    fn select_profile_for_tdp(&self, tdp: f64) {
+        let Some(profile_override) = self
+            .hardware
+            .as_ref()
+            .and_then(|h| h.platform_profile_override.as_ref())
+        else {
+            return;
+        };
+        let Some(entry) = profile_override
+            .profiles
+            .iter()
+            .find(|entry| tdp <= entry.max_tdp)
+        else {
+            return;
+        };
+        let device = &profile_override.device;
+        match set_device_profile(device, &entry.profile) {
+            Ok(true) => log::info!(
+                "Set platform profile {device} to {} for TDP {tdp} W",
+                entry.profile
+            ),
+            Ok(false) => (),
+            Err(TDPError::FeatureUnsupported) => {
+                log::debug!("Platform profile device {device} not found")
+            }
+            Err(e) => log::warn!("Failed to set platform profile {device}: {e:?}"),
+        }
+    }
+
     fn write_limit(&self, file_name: &str, value: &str) -> TDPResult<()> {
         let mut written = false;
         let mut error = None;
@@ -138,7 +171,6 @@ impl TDPDevice for Tdp {
             log::warn!("{}", err);
             return Err(TDPError::InvalidArgument(String::from(err)));
         }
-
         // Get the current boost value so the peak tdp can be set *boost*
         // distance away.
         let mut boost = self.boost().await?;
@@ -146,6 +178,10 @@ impl TDPDevice for Tdp {
             log::warn!("Boost is less than 0, setting to 0");
             boost = 0.0;
         }
+
+        // After reading the boost: firmware may rewrite both limits for the
+        // new profile.
+        self.select_profile_for_tdp(value);
 
         // Convert the value to a writable string
         let value = format!("{}", value * 1000000.0);

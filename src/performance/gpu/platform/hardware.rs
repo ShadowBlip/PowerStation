@@ -1,4 +1,6 @@
-use crate::performance::gpu::platform::model_config::{Config, ModelConfig};
+use crate::performance::gpu::platform::model_config::{
+    Config, ModelConfig, PlatformProfileOverride, PlatformProfileOverrides,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -9,6 +11,7 @@ pub struct Hardware {
     pub min_tdp: f64,
     pub max_tdp: f64,
     pub max_boost: f64,
+    pub platform_profile_override: Option<PlatformProfileOverride>,
 }
 
 impl Hardware {
@@ -16,6 +19,7 @@ impl Hardware {
     pub const AMD_APU_DATABASE: &str = "amd_apu_database.toml";
     pub const INTEL_APU_DATABASE: &str = "intel_apu_database.toml";
     pub const DMI_OVERRIDES_APU_DATABASE: &str = "dmi_overrides_apu_database.toml";
+    pub const PLATFORM_PROFILE_OVERRIDES: &str = "platform_profile_overrides.toml";
 
     // Enhanced new method that loads and parses configurations
     pub fn new() -> Option<Self> {
@@ -55,6 +59,7 @@ impl Hardware {
             min_tdp: 0.0,
             max_tdp: 0.0,
             max_boost: 0.0,
+            platform_profile_override: None,
         };
 
         // Get current model with two-level matching strategy
@@ -77,7 +82,41 @@ impl Hardware {
             }
         }
 
+        hardware.platform_profile_override =
+            Self::load_platform_profile_override(&platform_dir, &current_model);
+
         Ok(hardware)
+    }
+
+    /// Reads the platform profile override of the given model, if there is one
+    fn load_platform_profile_override(
+        platform_dir: &Path,
+        model: &str,
+    ) -> Option<PlatformProfileOverride> {
+        let path = platform_dir.join(Self::PLATFORM_PROFILE_OVERRIDES);
+        let config_str = match fs::read_to_string(&path) {
+            Ok(config_str) => config_str,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                log::debug!("Configuration file does not exist: {:?}", path);
+                return None;
+            }
+            Err(e) => {
+                log::error!("Failed to read configuration file {:?}: {}", path, e);
+                return None;
+            }
+        };
+        let config: PlatformProfileOverrides = match toml::from_str(&config_str) {
+            Ok(config) => config,
+            Err(e) => {
+                log::error!("Failed to parse configuration file {:?}: {}", path, e);
+                return None;
+            }
+        };
+
+        config
+            .models
+            .into_iter()
+            .find(|entry| entry.model_name.eq_ignore_ascii_case(model))
     }
 
     // Read and parse a single TOML file
