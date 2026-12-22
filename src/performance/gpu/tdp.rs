@@ -38,6 +38,11 @@ pub trait TDPDevice: Sync + Send + HardwareAccess {
     async fn power_profiles_available(&self) -> TDPResult<Vec<String>>;
     async fn set_power_profile(&mut self, profile: String) -> TDPResult<()>;
 
+    /// Write the last requested limits again if firmware has replaced them
+    async fn reapply(&mut self) -> TDPResult<()> {
+        Ok(())
+    }
+
     // Default implementations for hardware-based methods
     async fn min_tdp(&self) -> TDPResult<f64> {
         log::info!("Get TDP Min");

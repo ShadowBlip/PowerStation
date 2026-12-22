@@ -27,6 +27,11 @@ impl GPUTDPDBusIface {
     pub fn new(dev: Arc<Mutex<TDPDevices>>) -> GPUTDPDBusIface {
         GPUTDPDBusIface { dev }
     }
+
+    /// The TDP device controlled by this interface
+    pub fn device(&self) -> Arc<Mutex<TDPDevices>> {
+        self.dev.clone()
+    }
 }
 
 #[interface(name = "org.shadowblip.GPU.Card.TDP")]

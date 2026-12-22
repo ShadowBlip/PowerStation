@@ -7,4 +7,5 @@ pub mod drm;
 pub mod intel;
 pub mod interface;
 pub mod platform;
+pub mod power_supply;
 pub mod tdp;
