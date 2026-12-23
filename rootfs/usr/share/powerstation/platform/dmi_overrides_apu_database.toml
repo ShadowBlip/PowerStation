@@ -161,6 +161,13 @@ min_tdp = 3.0
 max_tdp = 45.0
 max_boost = 1.0
 
+# Battery and USB are limited to 55 W; DMI alone cannot identify DC power or Frost Bay cooling.
+[[models]]
+model_name = "ONEXPLAYER X2Mini PRO"
+min_tdp = 10.0
+max_tdp = 55.0
+max_boost = 0.0
+
 # Framework Desktop
 [[models]]
 model_name = "Desktop (AMD Ryzen AI Max 300 Series)"
