@@ -24,6 +24,14 @@ impl HardwareAccess for Tdp {
 }
 
 impl Tdp {
+    #[cfg(test)]
+    pub fn with_package_domain(path: PathBuf) -> Self {
+        Self {
+            hardware: None,
+            package_domains: HashSet::from([path]),
+        }
+    }
+
     pub fn new(_path: String) -> Tdp {
         let hardware = match Hardware::new() {
             Some(hardware) => {

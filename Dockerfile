@@ -3,6 +3,7 @@ FROM rust:1.88
 RUN dpkg --add-architecture arm64
 RUN apt-get update && apt-get install -y \
   cmake \
+  dbus-daemon \
   build-essential \
   libpci-dev \
   libclang-15-dev

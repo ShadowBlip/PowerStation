@@ -359,13 +359,24 @@ impl TDPDevice for Tdp {
     }
 
     async fn set_power_profile(&mut self, profile: String) -> TDPResult<()> {
+        self.change_profile(profile).await.map(|_| ())
+    }
+
+    async fn power_profiles_available(&self) -> TDPResult<Vec<String>> {
+        self.available_profiles().await
+    }
+}
+
+impl Tdp {
+    pub async fn change_profile(&mut self, profile: String) -> TDPResult<bool> {
         log::info!("Set power_profile");
         if self.acpi.is_some() {
             let acpi = self.acpi.as_mut().unwrap();
-            match acpi.set_power_profile(profile.clone()).await {
+            let result = acpi.set_power_profile(profile.clone()).await;
+            match result {
                 Ok(_) => {
                     log::info!("Power profile was set to {profile}");
-                    return Ok(());
+                    return result;
                 }
                 Err(e) => {
                     log::warn!("Failed to set power profile using ACPI: {e:?}");
@@ -379,7 +390,7 @@ impl TDPDevice for Tdp {
             match ryzenadj.set_power_profile(profile.clone()).await {
                 Ok(_) => {
                     log::info!("Power profile was set to {profile}");
-                    return Ok(());
+                    return Ok(true);
                 }
                 Err(e) => {
                     log::warn!("Failed to set power profile using RyzenAdj: {e:?}");
@@ -392,7 +403,7 @@ impl TDPDevice for Tdp {
         ))
     }
 
-    async fn power_profiles_available(&self) -> TDPResult<Vec<String>> {
+    async fn available_profiles(&self) -> TDPResult<Vec<String>> {
         if self.acpi.is_some() {
             let acpi = self.acpi.as_ref().unwrap();
             match acpi.power_profiles_available().await {

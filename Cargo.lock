@@ -950,6 +950,7 @@ dependencies = [
  "rog_platform",
  "serde",
  "simple_logger",
+ "tempfile",
  "tokio",
  "toml",
  "udev 0.9.3",
