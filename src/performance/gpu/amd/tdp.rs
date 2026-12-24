@@ -146,9 +146,19 @@ impl TDPDevice for Tdp {
 
     async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
         log::info!("Set TDP");
-        if let Some(wmi) = self.asus_wmi.as_mut().filter(|wmi| wmi.has_limits) {
-            return wmi.set_tdp(value).await;
-        }
+        if let Some(wmi) = &self.asus_wmi {
+            match wmi.try_set_tdp(value).await {
+                Ok(true) => {
+                    log::info!("TDP set to {value}");
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    log::warn!("Failed to set TDP using Asus WMI: {e:?}");
+                    return Err(e);
+                }
+            };
+        };
 
         if let Some(hwmon) = self.hwmon.as_mut() {
             match hwmon.set_tdp(value).await {
@@ -229,8 +239,11 @@ impl TDPDevice for Tdp {
 
     async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
         log::info!("Set TDP Boost");
-        if let Some(wmi) = self.asus_wmi.as_mut().filter(|wmi| wmi.has_limits) {
-            return wmi.set_boost(value).await;
+        if let Some(wmi) = self.asus_wmi.as_ref().filter(|wmi| wmi.has_limits) {
+            match wmi.set_boost(value).await {
+                Err(TDPError::FeatureUnsupported) => {}
+                result => return result,
+            }
         }
 
         if let Some(hwmon) = self.hwmon.as_mut() {
