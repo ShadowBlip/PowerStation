@@ -15,6 +15,13 @@ pub enum TDPDevices {
 }
 
 impl TDPDevices {
+    pub fn pins_limits(&self) -> bool {
+        match self {
+            Self::Amd(dev) => dev.pins_limits(),
+            Self::Intel(dev) => dev.pins_limits(),
+        }
+    }
+
     pub async fn tdp(&self) -> TDPResult<f64> {
         match self {
             Self::Amd(dev) => dev.tdp().await,
@@ -86,10 +93,10 @@ impl TDPDevices {
         }
     }
 
-    pub async fn set_power_profile(&mut self, profile: String) -> TDPResult<()> {
+    pub async fn set_power_profile(&mut self, profile: String) -> TDPResult<bool> {
         match self {
-            Self::Amd(dev) => dev.set_power_profile(profile).await,
-            Self::Intel(dev) => dev.set_power_profile(profile).await,
+            Self::Amd(dev) => dev.change_profile(profile).await,
+            Self::Intel(dev) => dev.set_power_profile(profile).await.map(|()| true),
         }
     }
 
