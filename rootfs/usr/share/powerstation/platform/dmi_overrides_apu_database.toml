@@ -161,7 +161,7 @@ min_tdp = 3.0
 max_tdp = 45.0
 max_boost = 1.0
 
-# Battery and USB are limited to 55 W; DMI alone cannot identify DC power or Frost Bay cooling.
+# Match battery and 100 W USB-C; DMI can't select 20 W on low-power USB-C or 80 W on DC.
 [[models]]
 model_name = "ONEXPLAYER X2Mini PRO"
 min_tdp = 10.0
