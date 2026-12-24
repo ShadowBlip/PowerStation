@@ -2,10 +2,11 @@
 <!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node>
   <interface name="org.shadowblip.GPU.Card.TDP">
-    <!-- Additional power above TDP, in watts. -->
-    <property name="Boost" type="d" access="readwrite">
-      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="invalidates"/>
-    </property>
+    <!--
+     The TDP boost for AMD is the total difference between the Fast PPT Limit
+     and the STAPM limit.
+     -->
+    <property name="Boost" type="d" access="readwrite"/>
     <property name="MaxBoost" type="d" access="read"/>
     <property name="PowerProfile" type="s" access="readwrite"/>
     <!--
@@ -14,9 +15,7 @@
     <!--
      Sets the given TDP value
      -->
-    <property name="TDP" type="d" access="readwrite">
-      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="invalidates"/>
-    </property>
+    <property name="TDP" type="d" access="readwrite"/>
     <property name="MinTDP" type="d" access="read"/>
     <property name="MaxTDP" type="d" access="read"/>
     <property name="ThermalThrottleLimitC" type="d" access="readwrite"/>

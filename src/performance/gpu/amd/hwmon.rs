@@ -2,7 +2,7 @@ use std::{collections::HashMap, fs, io, path::PathBuf};
 
 use udev::Device;
 
-use super::ppt::{PptControl, Targets};
+use super::ppt::{PptControl, Read, Targets};
 
 use crate::performance::gpu::{
     platform::hardware::Hardware,
@@ -132,6 +132,18 @@ impl Hwmon {
             .map_err(|e| TDPError::IOError(format!("{}: {e}", path.display())))
     }
 
+    fn cached_cap(&self, label: &str) -> TDPResult<u64> {
+        let prefix = self
+            .label_map
+            .get(label)
+            .ok_or(TDPError::FeatureUnsupported)?;
+        self.device
+            .attribute_value(format!("{prefix}_cap"))
+            .and_then(|v| v.to_str())
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or(TDPError::FeatureUnsupported)
+    }
+
     fn write_cap(&mut self, label: &str, watts: f64) -> TDPResult<()> {
         let prefix = self
             .label_map
@@ -155,13 +167,32 @@ impl PptControl for Hwmon {
         &mut self.targets
     }
 
-    fn read_tdp(&self) -> TDPResult<f64> {
-        Ok(self.read_cap("slowPPT")? as f64 / TDP_SCALE)
+    fn read_tdp(&self, purpose: Read) -> TDPResult<f64> {
+        let slow = match self.read_cap("slowPPT") {
+            Err(TDPError::FeatureUnsupported)
+                if matches!(purpose, Read::Telemetry) && self.targets.active() =>
+            {
+                self.cached_cap("slowPPT")?
+            }
+            result => result?,
+        };
+        Ok(slow as f64 / TDP_SCALE)
     }
 
-    fn read_boost(&self) -> TDPResult<f64> {
-        let slow = self.read_cap("slowPPT")?;
-        let fast = self.read_cap("fastPPT")?;
+    fn read_boost(&self, purpose: Read) -> TDPResult<f64> {
+        let live = self
+            .read_cap("slowPPT")
+            .and_then(|slow| self.read_cap("fastPPT").map(|fast| (slow, fast)));
+        // zbus may read back immediately after a write while a cap is unavailable.
+        // Use the legacy cache only for telemetry, and don't mix live and cached caps.
+        let (slow, fast) = match live {
+            Err(TDPError::FeatureUnsupported)
+                if matches!(purpose, Read::Telemetry) && self.targets.active() =>
+            {
+                (self.cached_cap("slowPPT")?, self.cached_cap("fastPPT")?)
+            }
+            result => result?,
+        };
         Ok(fast.saturating_sub(slow) as f64 / TDP_SCALE)
     }
 
@@ -179,7 +210,9 @@ impl PptControl for Hwmon {
 
 impl Hwmon {
     pub(super) fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        self.read_cap("fastPPT")?;
+        if !self.targets.active() {
+            self.read_cap("fastPPT")?;
+        }
         self.change_boost(value)
     }
 }

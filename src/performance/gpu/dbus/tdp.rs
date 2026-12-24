@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use zbus::{fdo, object_server::SignalEmitter};
+use zbus::fdo;
 use zbus_macros::interface;
 
 use tokio::sync::Mutex;
@@ -27,25 +27,12 @@ impl GPUTDPDBusIface {
     pub fn new(dev: Arc<Mutex<TDPDevices>>) -> GPUTDPDBusIface {
         GPUTDPDBusIface { dev }
     }
-
-    async fn invalidate_limits(&self, emitter: &SignalEmitter<'_>) {
-        if let Err(err) = fdo::Properties::properties_changed(
-            emitter,
-            <Self as zbus::object_server::Interface>::name(),
-            Default::default(),
-            std::borrow::Cow::Borrowed(&["TDP", "Boost"]),
-        )
-        .await
-        {
-            log::warn!("Failed to invalidate power limits: {err}");
-        }
-    }
 }
 
 #[interface(name = "org.shadowblip.GPU.Card.TDP")]
 impl GPUTDPDBusIface {
     /// Get the currently set TDP value
-    #[zbus(property(emits_changed_signal = "invalidates"), name = "TDP")]
+    #[zbus(property, name = "TDP")]
     async fn tdp(&self) -> fdo::Result<f64> {
         match self.dev.lock().await.tdp().await {
             TDPResult::Ok(result) => Ok(result),
@@ -55,23 +42,11 @@ impl GPUTDPDBusIface {
 
     /// Sets the given TDP value
     #[zbus(property, name = "TDP")]
-    async fn set_tdp(
-        &mut self,
-        value: f64,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<()> {
-        let result = self.dev.lock().await.set_tdp(value).await;
-        // zbus only invalidates TDP on success. A TDP write also updates burst
-        // limits, and a hardware error can leave only some registers updated.
-        if result.is_ok() {
-            self.boost_invalidate(&emitter).await?;
-        } else if matches!(
-            result,
-            Err(TDPError::IOError(_) | TDPError::FailedOperation(_))
-        ) {
-            self.invalidate_limits(&emitter).await;
+    async fn set_tdp(&mut self, value: f64) -> fdo::Result<()> {
+        match self.dev.lock().await.set_tdp(value).await {
+            TDPResult::Ok(result) => Ok(result),
+            TDPResult::Err(err) => Err(err.into()),
         }
-        result.map_err(Into::into)
     }
 
     #[zbus(property)]
@@ -90,8 +65,9 @@ impl GPUTDPDBusIface {
         }
     }
 
-    /// Additional power above TDP, in watts.
-    #[zbus(property(emits_changed_signal = "invalidates"))]
+    /// The TDP boost for AMD is the total difference between the Fast PPT Limit
+    /// and the STAPM limit.
+    #[zbus(property)]
     async fn boost(&self) -> fdo::Result<f64> {
         match self.dev.lock().await.boost().await {
             TDPResult::Ok(result) => Ok(result),
@@ -108,22 +84,11 @@ impl GPUTDPDBusIface {
     }
 
     #[zbus(property)]
-    async fn set_boost(
-        &mut self,
-        value: f64,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<()> {
-        let result = self.dev.lock().await.set_boost(value).await;
-        // Selecting a backend for Boost may also change which base TDP reports.
-        if result.is_ok() {
-            self.t_d_p_invalidate(&emitter).await?;
-        } else if matches!(
-            result,
-            Err(TDPError::IOError(_) | TDPError::FailedOperation(_))
-        ) {
-            self.invalidate_limits(&emitter).await;
+    async fn set_boost(&mut self, value: f64) -> fdo::Result<()> {
+        match self.dev.lock().await.set_boost(value).await {
+            TDPResult::Ok(result) => Ok(result),
+            TDPResult::Err(err) => Err(err.into()),
         }
-        result.map_err(Into::into)
     }
 
     #[zbus(property)]
@@ -157,14 +122,11 @@ impl GPUTDPDBusIface {
     }
 
     #[zbus(property)]
-    async fn set_power_profile(
-        &mut self,
-        profile: String,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<()> {
-        self.dev.lock().await.set_power_profile(profile).await?;
-        self.invalidate_limits(&emitter).await;
-        Ok(())
+    async fn set_power_profile(&mut self, profile: String) -> fdo::Result<()> {
+        match self.dev.lock().await.set_power_profile(profile).await {
+            TDPResult::Ok(result) => Ok(result),
+            TDPResult::Err(err) => Err(err.into()),
+        }
     }
 
     #[zbus(property)]

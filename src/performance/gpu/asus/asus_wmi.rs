@@ -38,17 +38,6 @@ impl AsusWmi {
         }
     }
 
-    pub fn has_limits(&self) -> bool {
-        let has = |name: &str| {
-            self.attributes
-                .attributes()
-                .iter()
-                .any(|a| a.name() == name)
-        };
-        (has("ppt_pl1_spl") || self.platform.has_ppt_pl1_spl())
-            && (has("ppt_platform_sppt") || self.platform.has_ppt_platform_sppt())
-    }
-
     /// Returns the currently set STAPM value
     pub async fn tdp(&self) -> TDPResult<f64> {
         let attr = self
@@ -108,9 +97,7 @@ impl AsusWmi {
         }
 
         // Set the boost back to the expected value with the new TDP
-        self.set_boost(boost).await.map_err(|err| {
-            TDPError::FailedOperation(format!("SPL changed, but restoring boost failed: {err:?}"))
-        })?;
+        self.set_boost(boost).await?;
 
         Ok(())
     }

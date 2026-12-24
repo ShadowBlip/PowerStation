@@ -6,7 +6,7 @@ use crate::performance::gpu::{
 };
 
 use super::hwmon::Hwmon;
-use super::ppt::PptControl;
+use super::ppt::{PptControl, Read};
 #[cfg(target_arch = "x86_64")]
 use super::ryzenadj::RyzenAdjTdp;
 
@@ -45,20 +45,8 @@ impl Tdp {
         None
     }
 
-    async fn set_limit(&mut self, limit: Limit) -> TDPResult<()> {
-        // As with reads, keep related writes on the active PPT backend, even
-        // if WMI becomes available again. Never retry a failed WMI write.
-        let active = self.active_ppt().is_some();
-        if let Some(wmi) = self
-            .asus_wmi
-            .as_mut()
-            .filter(|wmi| !active && wmi.has_limits())
-        {
-            return match limit {
-                Limit::Tdp(watts) => wmi.set_tdp(watts).await,
-                Limit::Boost(watts) => wmi.set_boost(watts).await,
-            };
-        }
+    fn set_ppt(&mut self, limit: Limit) -> TDPResult<()> {
+        let active = self.pins_limits();
         if let Some(hwmon) = self
             .hwmon
             .as_mut()
@@ -160,55 +148,114 @@ impl Tdp {
 }
 
 impl TDPDevice for Tdp {
-    async fn tdp(&self) -> TDPResult<f64> {
-        log::info!("Get TDP");
-        if let Some(dev) = self.active_ppt() {
-            return dev.read_tdp();
-        }
+    fn pins_limits(&self) -> bool {
+        self.active_ppt().is_some()
+    }
 
-        if let Some(wmi) = self.asus_wmi.as_ref().filter(|wmi| wmi.has_limits()) {
-            return wmi.tdp().await;
+    async fn tdp(&self) -> TDPResult<f64> {
+        if let Some(dev) = self.active_ppt() {
+            return dev.read_tdp(Read::Telemetry);
         }
+        log::info!("Get TDP");
+
+        // TODO: set platform profile based on % of max TDP.
+        if self.asus_wmi.is_some() {
+            let asus_wmi = self.asus_wmi.as_ref().unwrap();
+            match asus_wmi.tdp().await {
+                Ok(tdp) => {
+                    log::info!("TDP is currently {tdp}");
+                    return Ok(tdp);
+                }
+                Err(e) => {
+                    log::warn!("Failed to read current TDP using Asus WMI: {e:?}");
+                }
+            };
+        };
+
         if let Some(hwmon) = &self.hwmon {
-            match hwmon.read_tdp() {
+            match hwmon.read_tdp(Read::Telemetry) {
                 Err(TDPError::FeatureUnsupported) => {}
                 result => return result,
             }
         }
         #[cfg(target_arch = "x86_64")]
         if let Some(ryzenadj) = &self.ryzenadj {
-            return ryzenadj.read_tdp();
+            return ryzenadj.read_tdp(Read::Telemetry);
         }
         Err(TDPError::FeatureUnsupported)
     }
 
     async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
-        self.set_limit(Limit::Tdp(value)).await
+        if self.pins_limits() {
+            return self.set_ppt(Limit::Tdp(value));
+        }
+        log::info!("Set TDP");
+        if self.asus_wmi.is_some() {
+            let asus_wmi = self.asus_wmi.as_mut().unwrap();
+            match asus_wmi.set_tdp(value).await {
+                Ok(_) => {
+                    log::info!("TDP set to {value}");
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::warn!("Failed to set TDP using Asus WMI: {e:?}");
+                }
+            };
+        };
+
+        self.set_ppt(Limit::Tdp(value))
     }
 
     async fn boost(&self) -> TDPResult<f64> {
-        log::info!("Get TDP Boost");
         if let Some(dev) = self.active_ppt() {
-            return dev.read_boost();
+            return dev.read_boost(Read::Telemetry);
         }
-        if let Some(wmi) = self.asus_wmi.as_ref().filter(|wmi| wmi.has_limits()) {
-            return wmi.boost().await;
-        }
+        log::info!("Get TDP Boost");
+        if self.asus_wmi.is_some() {
+            let asus_wmi = self.asus_wmi.as_ref().unwrap();
+            match asus_wmi.boost().await {
+                Ok(boost) => {
+                    log::info!("Boost is currently {boost}");
+                    return Ok(boost);
+                }
+                Err(e) => {
+                    log::warn!("Failed to read current boost using Asus WMI: {e:?}");
+                }
+            };
+        };
+
         if let Some(hwmon) = &self.hwmon {
-            match hwmon.read_boost() {
+            match hwmon.read_boost(Read::Telemetry) {
                 Err(TDPError::FeatureUnsupported) => {}
                 result => return result,
             }
         }
         #[cfg(target_arch = "x86_64")]
         if let Some(ryzenadj) = &self.ryzenadj {
-            return ryzenadj.read_boost();
+            return ryzenadj.read_boost(Read::Telemetry);
         }
         Err(TDPError::FeatureUnsupported)
     }
 
     async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        self.set_limit(Limit::Boost(value)).await
+        if self.pins_limits() {
+            return self.set_ppt(Limit::Boost(value));
+        }
+        log::info!("Set TDP Boost");
+        if self.asus_wmi.is_some() {
+            let asus_wmi = self.asus_wmi.as_mut().unwrap();
+            match asus_wmi.set_boost(value).await {
+                Ok(_) => {
+                    log::info!("Boost set to {value}");
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::warn!("Failed to set boost using Asus WMI: {e:?}");
+                }
+            };
+        };
+
+        self.set_ppt(Limit::Boost(value))
     }
 
     async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
@@ -282,9 +329,10 @@ impl TDPDevice for Tdp {
         log::info!("Set power_profile");
         if self.acpi.is_some() {
             let acpi = self.acpi.as_mut().unwrap();
-            match acpi.set_power_profile(profile.clone()).await {
-                Ok(changed) => {
-                    if changed {
+            let result = acpi.set_power_profile(profile.clone()).await;
+            match result {
+                Ok(_) => {
+                    if matches!(result, Ok(true)) {
                         self.reset_targets();
                     }
                     log::info!("Power profile was set to {profile}");

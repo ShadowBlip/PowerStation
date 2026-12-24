@@ -3,7 +3,7 @@ use std::error::Error;
 
 use libryzenadj::RyzenAdj;
 
-use super::ppt::{PptControl, Targets};
+use super::ppt::{PptControl, Read, Targets};
 
 use crate::performance::gpu::tdp::{TDPError, TDPResult};
 
@@ -98,7 +98,7 @@ impl RyzenAdjTdp {
     }
 
     /// Returns the current TDP value using ryzenadj
-    fn get_stapm_limit(&self) -> Result<f32, String> {
+    fn get_stapm_limit(&self, purpose: Read) -> Result<f32, String> {
         log::debug!("Getting stapm limit");
 
         // Return what we last set the value to for APU's that can't read this
@@ -107,7 +107,14 @@ impl RyzenAdjTdp {
             return Ok(self.unsupported_stapm_limit);
         }
 
-        self.ryzenadj.refresh().map_err(|e| e.to_string())?;
+        if let Err(err) = self.ryzenadj.refresh() {
+            // zbus may reread a property to notify clients after a successful
+            // write. Keep telemetry best-effort, but never program from a failed refresh.
+            match purpose {
+                Read::Telemetry => log::warn!("Failed to refresh RyzenAdj telemetry: {err}"),
+                Read::ForWrite => return Err(err.to_string()),
+            }
+        }
         match self.ryzenadj.get_stapm_limit() {
             Ok(x) => {
                 log::debug!("Got stapm limit: {}", x);
@@ -190,15 +197,17 @@ impl PptControl for RyzenAdjTdp {
         &mut self.targets
     }
 
-    fn read_tdp(&self) -> TDPResult<f64> {
-        let watts = self.get_stapm_limit().map_err(TDPError::FailedOperation)?;
+    fn read_tdp(&self, purpose: Read) -> TDPResult<f64> {
+        let watts = self
+            .get_stapm_limit(purpose)
+            .map_err(TDPError::FailedOperation)?;
         Ok((f64::from(watts) * 1000.0).round() / 1000.0)
     }
 
-    fn read_boost(&self) -> TDPResult<f64> {
+    fn read_boost(&self, purpose: Read) -> TDPResult<f64> {
         // Use one SMU snapshot for both readings. A second refresh between
         // them can turn a change in TDP into an apparent change in boost.
-        let tdp = self.read_tdp()?;
+        let tdp = self.read_tdp(purpose)?;
         if !tdp.is_finite() || tdp < 1.0 {
             return Err(TDPError::FailedOperation(format!(
                 "Invalid STAPM readback: {tdp} W"

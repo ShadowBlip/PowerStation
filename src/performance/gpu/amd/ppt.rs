@@ -31,10 +31,15 @@ impl Targets {
     }
 }
 
+pub(super) enum Read {
+    Telemetry,
+    ForWrite,
+}
+
 pub(super) trait PptControl {
     fn targets(&mut self) -> &mut Targets;
-    fn read_tdp(&self) -> TDPResult<f64>;
-    fn read_boost(&self) -> TDPResult<f64>;
+    fn read_tdp(&self, purpose: Read) -> TDPResult<f64>;
+    fn read_boost(&self, purpose: Read) -> TDPResult<f64>;
     fn write_base(&mut self, tdp: f64) -> TDPResult<f64>;
     fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()>;
 
@@ -44,7 +49,7 @@ pub(super) trait PptControl {
         }
         let boost = match self.targets().boost {
             Boost::Requested(watts) | Boost::Partial(watts) => watts,
-            Boost::ReadDevice => self.read_boost()?,
+            Boost::ReadDevice => self.read_boost(Read::ForWrite)?,
         };
         let tdp = self.write_base(tdp)?;
         // If a later write fails, never infer boost from the half-written registers.
@@ -61,7 +66,7 @@ pub(super) trait PptControl {
                 "Invalid boost: {boost} W"
             )));
         }
-        let observed = self.read_tdp()?;
+        let observed = self.read_tdp(Read::ForWrite)?;
         if !observed.is_finite() || observed < 1.0 {
             return Err(TDPError::FailedOperation(format!(
                 "Invalid TDP readback: {observed} W"
@@ -98,10 +103,10 @@ mod tests {
         fn targets(&mut self) -> &mut Targets {
             &mut self.targets
         }
-        fn read_tdp(&self) -> TDPResult<f64> {
+        fn read_tdp(&self, _: Read) -> TDPResult<f64> {
             Ok(self.observed)
         }
-        fn read_boost(&self) -> TDPResult<f64> {
+        fn read_boost(&self, _: Read) -> TDPResult<f64> {
             Ok(self.allowance)
         }
         fn write_base(&mut self, tdp: f64) -> TDPResult<f64> {
