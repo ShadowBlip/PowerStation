@@ -146,18 +146,9 @@ impl TDPDevice for Tdp {
 
     async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
         log::info!("Set TDP");
-        if self.asus_wmi.is_some() {
-            let asus_wmi = self.asus_wmi.as_mut().unwrap();
-            match asus_wmi.set_tdp(value).await {
-                Ok(_) => {
-                    log::info!("TDP set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set TDP using Asus WMI: {e:?}");
-                }
-            };
-        };
+        if let Some(wmi) = self.asus_wmi.as_mut().filter(|wmi| wmi.has_limits) {
+            return wmi.set_tdp(value).await;
+        }
 
         if let Some(hwmon) = self.hwmon.as_mut() {
             match hwmon.set_tdp(value).await {
@@ -238,18 +229,9 @@ impl TDPDevice for Tdp {
 
     async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
         log::info!("Set TDP Boost");
-        if self.asus_wmi.is_some() {
-            let asus_wmi = self.asus_wmi.as_mut().unwrap();
-            match asus_wmi.set_boost(value).await {
-                Ok(_) => {
-                    log::info!("Boost set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set boost using Asus WMI: {e:?}");
-                }
-            };
-        };
+        if let Some(wmi) = self.asus_wmi.as_mut().filter(|wmi| wmi.has_limits) {
+            return wmi.set_boost(value).await;
+        }
 
         if let Some(hwmon) = self.hwmon.as_mut() {
             match hwmon.set_boost(value).await {

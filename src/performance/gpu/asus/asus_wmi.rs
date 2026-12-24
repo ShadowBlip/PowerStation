@@ -17,6 +17,7 @@ impl From<PlatformError> for TDPError {
 pub struct AsusWmi {
     attributes: FirmwareAttributes,
     platform: RogPlatform,
+    pub has_limits: bool,
 }
 
 impl AsusWmi {
@@ -26,9 +27,14 @@ impl AsusWmi {
             Ok(platform) => {
                 log::info!("Module asus-wmi found");
                 let attributes = FirmwareAttributes::new();
+                // Legacy probes enumerate sysfs attributes. Cache support, not wattages.
+                let has = |name: &str| attributes.attributes().iter().any(|a| a.name() == name);
+                let has_limits = (has("ppt_pl1_spl") || platform.has_ppt_pl1_spl())
+                    && (has("ppt_platform_sppt") || platform.has_ppt_platform_sppt());
                 Some(Self {
                     attributes,
                     platform,
+                    has_limits,
                 })
             }
             Err(err) => {
@@ -97,7 +103,9 @@ impl AsusWmi {
         }
 
         // Set the boost back to the expected value with the new TDP
-        self.set_boost(boost).await?;
+        self.set_boost(boost).await.map_err(|err| {
+            TDPError::FailedOperation(format!("SPL changed, but restoring boost failed: {err:?}"))
+        })?;
 
         Ok(())
     }
