@@ -90,7 +90,7 @@ mod tests {
         observed: f64,
         allowance: f64,
         base: f64,
-        burst: f64,
+        burst: Option<(f64, f64)>,
         fail_burst: bool,
     }
 
@@ -105,14 +105,14 @@ mod tests {
             Ok(self.allowance)
         }
         fn write_base(&mut self, tdp: f64) -> TDPResult<f64> {
-            self.base = tdp;
-            Ok(tdp)
+            self.base = tdp.floor();
+            Ok(self.base)
         }
         fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
             if self.fail_burst {
                 return Err(TDPError::FailedOperation("burst write failed".into()));
             }
-            self.burst = tdp + boost;
+            self.burst = Some((tdp, boost));
             Ok(())
         }
     }
@@ -124,17 +124,17 @@ mod tests {
             allowance: 5.0,
             ..Device::default()
         };
-        d.change_tdp(20.0).unwrap();
-        assert_eq!(d.burst, 25.0);
+        d.change_tdp(20.8).unwrap();
+        assert_eq!(d.burst.take(), Some((20.0, 5.0)));
         for boost in [0.0, 2.5] {
             d.change_boost(boost).unwrap();
-            assert_eq!(d.burst, 20.0 + boost);
+            assert_eq!(d.burst.take(), Some((20.0, boost)));
         }
         d.observed = 20.0;
         d.change_boost(0.0).unwrap();
         d.observed = 30.0;
         d.change_boost(0.0).unwrap();
-        assert_eq!(d.burst, 30.0);
+        assert_eq!(d.burst, Some((30.0, 0.0)));
     }
 
     #[test]
@@ -147,12 +147,13 @@ mod tests {
         d.change_boost(0.0).unwrap();
         assert!(d.change_tdp(f64::NAN).is_err());
         d.change_tdp(20.0).unwrap();
-        assert_eq!(d.burst, 20.0);
+        assert_eq!(d.burst, Some((20.0, 0.0)));
+        d.allowance = 2.0;
         d.change_tdp(25.0).unwrap();
-        assert_eq!(d.burst, 30.0);
+        assert_eq!(d.burst, Some((25.0, 2.0)));
         d.allowance = 0.0;
         d.change_tdp(30.0).unwrap();
-        assert_eq!(d.burst, 30.0);
+        assert_eq!(d.burst, Some((30.0, 0.0)));
     }
 
     #[test]
@@ -163,10 +164,9 @@ mod tests {
         };
         d.change_tdp(15.0).unwrap();
         d.change_boost(5.0).unwrap();
-        assert_eq!(d.burst, 15.0);
-        d.observed = 15.0;
+        assert_eq!(d.burst, Some((10.0, 5.0)));
         d.change_tdp(15.0).unwrap();
-        assert_eq!(d.burst, 20.0);
+        assert_eq!(d.burst, Some((15.0, 5.0)));
     }
 
     #[test]
@@ -174,19 +174,16 @@ mod tests {
         let mut d = Device {
             observed: 55.0,
             allowance: 5.0,
-            burst: 60.0,
             fail_burst: true,
             ..Device::default()
         };
         assert!(d.change_tdp(20.0).is_err());
-        assert_eq!((d.base, d.burst), (20.0, 60.0));
-        d.allowance = d.burst - d.base;
+        assert_eq!(d.base, 20.0);
+        d.allowance = 60.0 - d.base;
         d.targets.reset();
         d.fail_burst = false;
         d.change_tdp(20.0).unwrap();
-        assert_eq!(d.burst, 25.0);
-        d.change_boost(0.0).unwrap();
-        assert_eq!(d.burst, 20.0);
+        assert_eq!(d.burst, Some((20.0, 5.0)));
     }
 
     #[test]
@@ -201,6 +198,47 @@ mod tests {
         assert!(d.change_boost(10.0).is_err());
         d.fail_burst = false;
         d.change_tdp(15.0).unwrap();
-        assert_eq!(d.burst, 15.0);
+        assert_eq!(d.burst, Some((15.0, 0.0)));
+    }
+
+    #[test]
+    fn profile_reset_releases_the_ceiling_and_pending_boost() {
+        let mut d = Device {
+            observed: 30.0,
+            allowance: 5.0,
+            ..Device::default()
+        };
+        d.change_tdp(10.0).unwrap();
+        d.targets.reset();
+        d.change_boost(0.0).unwrap();
+        assert_eq!(d.burst, Some((30.0, 0.0)));
+        d.targets.reset();
+        d.change_tdp(15.0).unwrap();
+        assert_eq!(d.burst, Some((15.0, 5.0)));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn failed_fast_ppt_keeps_the_allowance_used_for_slow_ppt() {
+        let mut d = Device {
+            allowance: 40.0,
+            ..Device::default()
+        };
+        let mut slow = 0;
+        let result = super::super::ryzenadj::write_ppt_limits(
+            &mut d.targets,
+            20.0,
+            4.0,
+            |watts| {
+                slow = watts;
+                Ok(())
+            },
+            |_| Err(TDPError::FailedOperation("fast PPT rejected".into())),
+        );
+        assert!(result.is_err());
+        assert_eq!(slow, 24_000);
+        d.targets.reset();
+        d.change_tdp(15.0).unwrap();
+        assert_eq!(d.burst, Some((15.0, 4.0)));
     }
 }

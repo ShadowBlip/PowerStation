@@ -27,6 +27,19 @@ impl GPUTDPDBusIface {
     pub fn new(dev: Arc<Mutex<TDPDevices>>) -> GPUTDPDBusIface {
         GPUTDPDBusIface { dev }
     }
+
+    async fn invalidate_limits(&self, emitter: &SignalEmitter<'_>) {
+        if let Err(err) = fdo::Properties::properties_changed(
+            emitter,
+            <Self as zbus::object_server::Interface>::name(),
+            Default::default(),
+            std::borrow::Cow::Borrowed(&["TDP", "Boost"]),
+        )
+        .await
+        {
+            log::warn!("Failed to invalidate power limits: {err}");
+        }
+    }
 }
 
 #[interface(name = "org.shadowblip.GPU.Card.TDP")]
@@ -56,8 +69,7 @@ impl GPUTDPDBusIface {
             result,
             Err(TDPError::IOError(_) | TDPError::FailedOperation(_))
         ) {
-            let _ = self.t_d_p_invalidate(&emitter).await;
-            let _ = self.boost_invalidate(&emitter).await;
+            self.invalidate_limits(&emitter).await;
         }
         result.map_err(Into::into)
     }
@@ -102,11 +114,14 @@ impl GPUTDPDBusIface {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
         let result = self.dev.lock().await.set_boost(value).await;
-        if matches!(
+        // Selecting a backend for Boost may also change which base TDP reports.
+        if result.is_ok() {
+            self.t_d_p_invalidate(&emitter).await?;
+        } else if matches!(
             result,
             Err(TDPError::IOError(_) | TDPError::FailedOperation(_))
         ) {
-            let _ = self.boost_invalidate(&emitter).await;
+            self.invalidate_limits(&emitter).await;
         }
         result.map_err(Into::into)
     }
@@ -142,11 +157,14 @@ impl GPUTDPDBusIface {
     }
 
     #[zbus(property)]
-    async fn set_power_profile(&mut self, profile: String) -> fdo::Result<()> {
-        match self.dev.lock().await.set_power_profile(profile).await {
-            TDPResult::Ok(result) => Ok(result),
-            TDPResult::Err(err) => Err(err.into()),
-        }
+    async fn set_power_profile(
+        &mut self,
+        profile: String,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        self.dev.lock().await.set_power_profile(profile).await?;
+        self.invalidate_limits(&emitter).await;
+        Ok(())
     }
 
     #[zbus(property)]

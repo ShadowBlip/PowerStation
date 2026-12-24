@@ -6,7 +6,7 @@ use super::ppt::{PptControl, Targets};
 
 use crate::performance::gpu::{
     platform::hardware::Hardware,
-    tdp::{HardwareAccess, TDPDevice, TDPError, TDPResult},
+    tdp::{HardwareAccess, TDPError, TDPResult},
 };
 
 /// Amount to scale the TDP values by. E.g. 15 == 15000000
@@ -177,41 +177,9 @@ impl PptControl for Hwmon {
     }
 }
 
-impl TDPDevice for Hwmon {
-    async fn tdp(&self) -> TDPResult<f64> {
-        self.read_tdp()
-    }
-
-    async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
-        self.change_tdp(value)
-    }
-
-    async fn boost(&self) -> TDPResult<f64> {
-        self.read_boost()
-    }
-
-    async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
+impl Hwmon {
+    pub(super) fn set_boost(&mut self, value: f64) -> TDPResult<()> {
         self.read_cap("fastPPT")?;
         self.change_boost(value)
-    }
-
-    async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
-        Err(TDPError::FeatureUnsupported)
-    }
-
-    async fn set_thermal_throttle_limit_c(&mut self, _limit: f64) -> TDPResult<()> {
-        Err(TDPError::FeatureUnsupported)
-    }
-
-    async fn power_profile(&self) -> TDPResult<String> {
-        Err(TDPError::FeatureUnsupported)
-    }
-
-    async fn power_profiles_available(&self) -> TDPResult<Vec<String>> {
-        Err(TDPError::FeatureUnsupported)
-    }
-
-    async fn set_power_profile(&mut self, _profile: String) -> TDPResult<()> {
-        Err(TDPError::FeatureUnsupported)
     }
 }

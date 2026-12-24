@@ -5,10 +5,7 @@ use libryzenadj::RyzenAdj;
 
 use super::ppt::{PptControl, Targets};
 
-use crate::performance::gpu::{
-    platform::hardware::Hardware,
-    tdp::{HardwareAccess, TDPDevice, TDPError, TDPResult},
-};
+use crate::performance::gpu::tdp::{TDPError, TDPResult};
 
 /// Steam Deck GPU ID
 const DEV_ID_VANGOGH: &str = "163f";
@@ -16,7 +13,6 @@ const DEV_ID_SEPHIROTH: &str = "1435";
 
 /// Implementation of TDP control for AMD GPUs
 pub struct RyzenAdjTdp {
-    //pub path: String,
     pub device_id: String,
     pub profile: String,
     ryzenadj: RyzenAdj,
@@ -24,14 +20,6 @@ pub struct RyzenAdjTdp {
     unsupported_ppt_limit_slow: f32,
     pub unsupported_thm_limit: f32,
     pub(super) targets: Targets,
-    // We need Hardware for the TDPDevice trait's default methods
-    hardware: Option<Hardware>,
-}
-
-impl HardwareAccess for RyzenAdjTdp {
-    fn hardware(&self) -> Option<&Hardware> {
-        self.hardware.as_ref()
-    }
 }
 
 unsafe impl Sync for RyzenAdjTdp {} // implementor (RyzenAdj) may be unsafe
@@ -39,7 +27,7 @@ unsafe impl Send for RyzenAdjTdp {} // implementor (RyzenAdj) may be unsafe
 
 impl RyzenAdjTdp {
     /// Create a new TDP instance
-    pub fn new(_path: String, device_id: String) -> Result<RyzenAdjTdp, Box<dyn Error>> {
+    pub fn new(device_id: String) -> Result<RyzenAdjTdp, Box<dyn Error>> {
         // Currently there is no known way to read this value
         let profile = String::from("power-saving");
 
@@ -56,17 +44,7 @@ impl RyzenAdjTdp {
         };
         let ryzenadj = RyzenAdj::new().map_err(|err| err.to_string())?;
 
-        // Get hardware instance for min/max TDP values
-        let hardware = match Hardware::new() {
-            Some(hardware) => {
-                log::info!("Found Hardware interface for RyzenAdj TDP control");
-                Some(hardware)
-            }
-            None => None,
-        };
-
         Ok(RyzenAdjTdp {
-            //path,
             device_id,
             profile,
             ryzenadj,
@@ -74,31 +52,12 @@ impl RyzenAdjTdp {
             unsupported_ppt_limit_slow: unsupported_stapm_limit,
             unsupported_thm_limit,
             targets: Targets::default(),
-            hardware,
         })
     }
 
     /// Returns true if ryzenadj cannot read values from the given GPU
     fn is_unsupported_gpu(&self) -> bool {
         matches!(self.device_id.as_str(), DEV_ID_VANGOGH | DEV_ID_SEPHIROTH)
-    }
-
-    /// Set the current Slow PPT limit using ryzenadj
-    fn set_ppt_limit_slow(&mut self, value: u32) -> Result<(), String> {
-        log::debug!("Setting slow ppt limit to {}", value);
-        match self.ryzenadj.set_slow_limit(value) {
-            Ok(()) => {
-                if self.is_unsupported_gpu() {
-                    self.unsupported_ppt_limit_slow = value as f32 / 1000.0;
-                }
-                Ok(())
-            }
-            Err(e) => {
-                let err = format!("Failed to set slow ppt limit: {}", e);
-                log::error!("{}", err);
-                Err(err)
-            }
-        }
     }
 
     // Get the PPT slow limit
@@ -112,19 +71,6 @@ impl RyzenAdjTdp {
             Ok(x) => Ok(x),
             Err(e) => {
                 let err = format!("Failed to get ppt slow limit: {}", e);
-                log::error!("{}", err);
-                Err(err)
-            }
-        }
-    }
-
-    /// Set the current Fast PPT limit using ryzenadj
-    fn set_ppt_limit_fast(&mut self, value: u32) -> Result<(), String> {
-        log::debug!("Setting fast ppt limit to {}", value);
-        match self.ryzenadj.set_fast_limit(value) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let err = format!("Failed to set fast ppt limit: {}", e);
                 log::error!("{}", err);
                 Err(err)
             }
@@ -221,9 +167,9 @@ impl RyzenAdjTdp {
     }
 
     /// Set the power profile to the given profile
-    fn set_power_profile(&self, profile: String) -> Result<(), String> {
+    fn apply_profile(&self, profile: &str) -> Result<(), String> {
         log::debug!("Setting power profile");
-        match profile.as_str() {
+        match profile {
             "power-saving" => self
                 .ryzenadj
                 .set_power_saving()
@@ -272,62 +218,61 @@ impl PptControl for RyzenAdjTdp {
     }
 
     fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
-        let (slow, fast) = ppt_limits(tdp, boost);
-        self.set_ppt_limit_slow(slow)
-            .map_err(TDPError::FailedOperation)?;
-        self.targets.partial(boost);
-        self.set_ppt_limit_fast(fast)
-            .map_err(TDPError::FailedOperation)
+        let unmonitored = self.is_unsupported_gpu();
+        write_ppt_limits(
+            &mut self.targets,
+            tdp,
+            boost,
+            |slow| {
+                self.ryzenadj.set_slow_limit(slow).map_err(|err| {
+                    TDPError::FailedOperation(format!("Failed to set slow PPT: {err}"))
+                })?;
+                if unmonitored {
+                    self.unsupported_ppt_limit_slow = slow as f32 / 1000.0;
+                }
+                Ok(())
+            },
+            |fast| {
+                self.ryzenadj.set_fast_limit(fast).map_err(|err| {
+                    TDPError::FailedOperation(format!("Failed to set fast PPT: {err}"))
+                })
+            },
+        )
     }
 }
 
-impl TDPDevice for RyzenAdjTdp {
-    async fn tdp(&self) -> TDPResult<f64> {
-        self.read_tdp()
-    }
+pub(super) fn write_ppt_limits(
+    targets: &mut Targets,
+    tdp: f64,
+    boost: f64,
+    write_slow: impl FnOnce(u32) -> TDPResult<()>,
+    write_fast: impl FnOnce(u32) -> TDPResult<()>,
+) -> TDPResult<()> {
+    let (slow, fast) = ppt_limits(tdp, boost);
+    write_slow(slow)?;
+    targets.partial(boost);
+    write_fast(fast)
+}
 
-    async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
-        self.change_tdp(value)
-    }
-
-    async fn boost(&self) -> TDPResult<f64> {
-        self.read_boost()
-    }
-
-    async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        self.change_boost(value)
-    }
-
-    async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
+impl RyzenAdjTdp {
+    pub(super) fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
         let limit = RyzenAdjTdp::get_thm_limit(self)
             .map_err(|err| TDPError::FailedOperation(err.to_string()))?;
         Ok(limit.into())
     }
 
-    async fn set_thermal_throttle_limit_c(&mut self, limit: f64) -> TDPResult<()> {
+    pub(super) fn set_thermal_throttle_limit_c(&mut self, limit: f64) -> TDPResult<()> {
         log::debug!("Setting thermal throttle limit to: {}", limit);
         let limit = limit as u32;
         RyzenAdjTdp::set_thm_limit(self, limit)
             .map_err(|err| TDPError::FailedOperation(err.to_string()))
     }
 
-    async fn power_profile(&self) -> TDPResult<String> {
-        Ok(self.profile.clone())
-    }
-
-    async fn set_power_profile(&mut self, profile: String) -> TDPResult<()> {
-        log::debug!("Setting power profile to: {}", profile);
-        RyzenAdjTdp::set_power_profile(self, profile.clone())
-            .map_err(|err| TDPError::FailedOperation(err.to_string()))?;
+    pub(super) fn set_power_profile(&mut self, profile: String) -> TDPResult<()> {
+        self.apply_profile(&profile)
+            .map_err(TDPError::FailedOperation)?;
         self.profile = profile;
         Ok(())
-    }
-
-    async fn power_profiles_available(&self) -> TDPResult<Vec<String>> {
-        Ok(vec![
-            "max-performance".to_string(),
-            "power-saving".to_string(),
-        ])
     }
 }
 
