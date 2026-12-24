@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use zbus::fdo;
+use zbus::{fdo, object_server::SignalEmitter};
 use zbus_macros::interface;
 
 use tokio::sync::Mutex;
@@ -32,7 +32,7 @@ impl GPUTDPDBusIface {
 #[interface(name = "org.shadowblip.GPU.Card.TDP")]
 impl GPUTDPDBusIface {
     /// Get the currently set TDP value
-    #[zbus(property, name = "TDP")]
+    #[zbus(property(emits_changed_signal = "invalidates"), name = "TDP")]
     async fn tdp(&self) -> fdo::Result<f64> {
         match self.dev.lock().await.tdp().await {
             TDPResult::Ok(result) => Ok(result),
@@ -42,11 +42,24 @@ impl GPUTDPDBusIface {
 
     /// Sets the given TDP value
     #[zbus(property, name = "TDP")]
-    async fn set_tdp(&mut self, value: f64) -> fdo::Result<()> {
-        match self.dev.lock().await.set_tdp(value).await {
-            TDPResult::Ok(result) => Ok(result),
-            TDPResult::Err(err) => Err(err.into()),
+    async fn set_tdp(
+        &mut self,
+        value: f64,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        let result = self.dev.lock().await.set_tdp(value).await;
+        // zbus only invalidates TDP on success. A TDP write also updates burst
+        // limits, and a hardware error can leave only some registers updated.
+        if result.is_ok() {
+            self.boost_invalidate(&emitter).await?;
+        } else if matches!(
+            result,
+            Err(TDPError::IOError(_) | TDPError::FailedOperation(_))
+        ) {
+            let _ = self.t_d_p_invalidate(&emitter).await;
+            let _ = self.boost_invalidate(&emitter).await;
         }
+        result.map_err(Into::into)
     }
 
     #[zbus(property)]
@@ -65,9 +78,8 @@ impl GPUTDPDBusIface {
         }
     }
 
-    /// The TDP boost for AMD is the total difference between the Fast PPT Limit
-    /// and the STAPM limit.
-    #[zbus(property)]
+    /// Additional power above TDP, in watts.
+    #[zbus(property(emits_changed_signal = "invalidates"))]
     async fn boost(&self) -> fdo::Result<f64> {
         match self.dev.lock().await.boost().await {
             TDPResult::Ok(result) => Ok(result),
@@ -84,11 +96,19 @@ impl GPUTDPDBusIface {
     }
 
     #[zbus(property)]
-    async fn set_boost(&mut self, value: f64) -> fdo::Result<()> {
-        match self.dev.lock().await.set_boost(value).await {
-            TDPResult::Ok(result) => Ok(result),
-            TDPResult::Err(err) => Err(err.into()),
+    async fn set_boost(
+        &mut self,
+        value: f64,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        let result = self.dev.lock().await.set_boost(value).await;
+        if matches!(
+            result,
+            Err(TDPError::IOError(_) | TDPError::FailedOperation(_))
+        ) {
+            let _ = self.boost_invalidate(&emitter).await;
         }
+        result.map_err(Into::into)
     }
 
     #[zbus(property)]

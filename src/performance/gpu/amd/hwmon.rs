@@ -18,7 +18,7 @@ pub struct Hwmon {
     hardware: Option<Hardware>,
     /// Udev device used to set/get sysfs properties
     device: Device,
-    targets: Targets,
+    pub(super) targets: Targets,
     /// Mapping of attribute labels to their attribute path. In the hwmon
     /// interface there are typically "*_label" attributes which name a particular
     /// set of attributes that denotes its function. For example, an interface
@@ -122,8 +122,12 @@ impl Hwmon {
             }
             result => result?,
         };
+        // amdgpu emits a lone newline when the cap is unavailable.
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(TDPError::FeatureUnsupported);
+        }
         value
-            .trim()
             .parse()
             .map_err(|e| TDPError::IOError(format!("{}: {e}", path.display())))
     }
@@ -161,8 +165,11 @@ impl PptControl for Hwmon {
         Ok(fast.saturating_sub(slow) as f64 / TDP_SCALE)
     }
 
-    fn write_base(&mut self, tdp: f64) -> TDPResult<()> {
-        self.write_cap("slowPPT", tdp)
+    fn write_base(&mut self, tdp: f64) -> TDPResult<f64> {
+        // amdgpu truncates cap writes to whole watts; use that same base for fast PPT.
+        let tdp = tdp.floor();
+        self.write_cap("slowPPT", tdp)?;
+        Ok(tdp)
     }
 
     fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
