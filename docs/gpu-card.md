@@ -13,25 +13,6 @@
 
 ### Methods
 
-#### SetTDPAndBoost
-
-Set sustained TDP and additional boost in watts in one request on AMD hwmon or
-RyzenAdj. Both values must be finite and within the device's advertised limits.
-With zero boost, all requested limits equal TDP. The property setters remain
-available for older clients.
-
-The hardware writes are sequential. `NotSupported` means nothing was written;
-`InvalidArgs` rejects the pair before writing. On a write error, earlier limits
-may already have changed. Do not retry via the property setters. The method
-invalidates `TDP` and `Boost` rather than reporting unconfirmed hardware values.
-
-##### Arguments
-
-| Name | Direction | Type | Description |
-| --- | :---: | :---: | --- |
-| **tdp** | *in* | *d* | Sustained TDP in watts |
-| **boost** | *in* | *d* | Additional boost in watts |
-
 ### Signals
 
 ## org.shadowblip.GPU.Card

@@ -6,6 +6,7 @@ use crate::performance::gpu::{
 };
 
 use super::hwmon::Hwmon;
+use super::ppt::PptControl;
 #[cfg(target_arch = "x86_64")]
 use super::ryzenadj::RyzenAdjTdp;
 
@@ -27,40 +28,6 @@ impl HardwareAccess for Tdp {
 }
 
 impl Tdp {
-    pub fn set_tdp_and_boost(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
-        if self.asus_wmi.is_some() {
-            return Err(TDPError::FeatureUnsupported);
-        }
-        let bounds = self
-            .hardware
-            .as_ref()
-            .ok_or_else(|| TDPError::FailedOperation("No hardware limits available".into()))?;
-        if !tdp.is_finite() || tdp < 1.0 || !(bounds.min_tdp..=bounds.max_tdp).contains(&tdp) {
-            return Err(TDPError::InvalidArgument(format!(
-                "TDP {tdp} W outside device range {}–{} W",
-                bounds.min_tdp, bounds.max_tdp
-            )));
-        }
-        if !boost.is_finite() || !(0.0..=bounds.max_boost).contains(&boost) {
-            return Err(TDPError::InvalidArgument(format!(
-                "Boost {boost} W outside device range 0–{} W",
-                bounds.max_boost
-            )));
-        }
-
-        // Select before writing. A backend error may leave some limits applied.
-        if let Some(hwmon) = &mut self.hwmon {
-            if hwmon.has_ppt_caps()? {
-                return hwmon.set_tdp_and_boost(tdp, boost);
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(ryzenadj) = &mut self.ryzenadj {
-            return ryzenadj.set_tdp_and_boost(tdp, boost);
-        }
-        Err(TDPError::FeatureUnsupported)
-    }
-
     pub async fn new(path: &str, device_id: &str) -> Tdp {
         let asus_wmi = match AsusWmi::new().await {
             Some(asus_wmi) => {
@@ -195,29 +162,15 @@ impl TDPDevice for Tdp {
 
         if let Some(hwmon) = self.hwmon.as_mut() {
             match hwmon.set_tdp(value).await {
-                Ok(tdp) => {
-                    log::info!("TDP set to {value}");
-                    return Ok(tdp);
-                }
-                Err(e) => {
-                    log::warn!("Failed to set TDP using hwmon: {e:?}");
-                }
-            };
+                Err(TDPError::FeatureUnsupported) => {}
+                result => return result,
+            }
         }
 
         #[cfg(target_arch = "x86_64")]
-        if self.ryzenadj.is_some() {
-            let ryzenadj = self.ryzenadj.as_mut().unwrap();
-            match ryzenadj.set_tdp(value).await {
-                Ok(_) => {
-                    log::info!("TDP set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set TDP using RyzenAdj: {e:?}");
-                }
-            };
-        };
+        if let Some(ryzenadj) = &mut self.ryzenadj {
+            return ryzenadj.set_tdp(value).await;
+        }
 
         Err(TDPError::FailedOperation(
             "No TDP Interface available to set TDP.".into(),
@@ -287,29 +240,15 @@ impl TDPDevice for Tdp {
 
         if let Some(hwmon) = self.hwmon.as_mut() {
             match hwmon.set_boost(value).await {
-                Ok(_) => {
-                    log::info!("Boost set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set boost using hwmon: {e:?}");
-                }
-            };
-        };
+                Err(TDPError::FeatureUnsupported) => {}
+                result => return result,
+            }
+        }
 
         #[cfg(target_arch = "x86_64")]
-        if self.ryzenadj.is_some() {
-            let ryzenadj = self.ryzenadj.as_mut().unwrap();
-            match ryzenadj.set_boost(value).await {
-                Ok(_) => {
-                    log::info!("Boost set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set boost using RyzenAdj: {e:?}");
-                }
-            };
-        };
+        if let Some(ryzenadj) = &mut self.ryzenadj {
+            return ryzenadj.set_boost(value).await;
+        }
 
         Err(TDPError::FailedOperation(
             "No TDP Interface available to set boost.".into(),
@@ -394,6 +333,13 @@ impl TDPDevice for Tdp {
 
     async fn set_power_profile(&mut self, profile: String) -> TDPResult<()> {
         log::info!("Set power_profile");
+        if let Some(hwmon) = &mut self.hwmon {
+            *hwmon.targets() = Default::default();
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(ryzenadj) = &mut self.ryzenadj {
+            *ryzenadj.targets() = Default::default();
+        }
         if self.acpi.is_some() {
             let acpi = self.acpi.as_mut().unwrap();
             match acpi.set_power_profile(profile.clone()).await {
@@ -457,46 +403,5 @@ impl TDPDevice for Tdp {
         Err(TDPError::FailedOperation(
             "No TDP Interface available to list available power profiles.".into(),
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invalid_pairs_are_rejected_before_trying_a_backend() {
-        let mut device = Tdp {
-            asus_wmi: None,
-            acpi: None,
-            #[cfg(target_arch = "x86_64")]
-            ryzenadj: None,
-            hwmon: None,
-            hardware: Some(Hardware {
-                min_tdp: 10.0,
-                max_tdp: 55.0,
-                max_boost: 0.0,
-            }),
-        };
-        for (tdp, boost) in [
-            (9.0, 0.0),
-            (56.0, 0.0),
-            (f64::NAN, 0.0),
-            (f64::INFINITY, 0.0),
-            (30.0, f64::NAN),
-            (30.0, -1.0),
-            (30.0, 1.0),
-        ] {
-            assert!(matches!(
-                device.set_tdp_and_boost(tdp, boost),
-                Err(TDPError::InvalidArgument(_))
-            ));
-        }
-        for tdp in [10.0, 55.0] {
-            assert!(matches!(
-                device.set_tdp_and_boost(tdp, 0.0),
-                Err(TDPError::FeatureUnsupported)
-            ));
-        }
     }
 }

@@ -1,6 +1,8 @@
-use std::{collections::HashMap, fs, io, ops::Add, path::PathBuf, str::FromStr};
+use std::{collections::HashMap, fs, io, path::PathBuf};
 
 use udev::Device;
+
+use super::ppt::{PptControl, Targets};
 
 use crate::performance::gpu::{
     platform::hardware::Hardware,
@@ -16,6 +18,7 @@ pub struct Hwmon {
     hardware: Option<Hardware>,
     /// Udev device used to set/get sysfs properties
     device: Device,
+    targets: Targets,
     /// Mapping of attribute labels to their attribute path. In the hwmon
     /// interface there are typically "*_label" attributes which name a particular
     /// set of attributes that denotes its function. For example, an interface
@@ -79,36 +82,11 @@ impl Hwmon {
         let hwmon = Self {
             hardware,
             device,
+            targets: Targets::default(),
             label_map,
         };
 
         Ok(hwmon)
-    }
-
-    pub(super) fn has_ppt_caps(&self) -> io::Result<bool> {
-        for label in ["slowPPT", "fastPPT"] {
-            let Some(prefix) = self.label_map.get(label) else {
-                return Ok(false);
-            };
-            if !self
-                .device
-                .syspath()
-                .join(format!("{prefix}_cap"))
-                .try_exists()?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    pub(super) fn set_tdp_and_boost(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
-        let slow = (tdp * TDP_SCALE) as u64;
-        let fast = slow + (boost * TDP_SCALE) as u64;
-        self.set_slow_ppt_cap(slow)?;
-        self.set_fast_ppt_cap(fast).map_err(|err| {
-            TDPError::IOError(format!("Failed to set fast PPT after slow PPT: {err}"))
-        })
     }
 
     /// Returns the detected TDP limits
@@ -131,63 +109,34 @@ impl Hwmon {
         Some(hardware)
     }
 
-    /// Returns the current slowPPT value
-    fn get_slow_ppt_cap<F>(&self) -> Option<F>
-    where
-        F: FromStr,
-    {
-        self.get_label_value("slowPPT", "cap")
+    fn read_cap(&self, label: &str) -> TDPResult<u64> {
+        let prefix = self
+            .label_map
+            .get(label)
+            .ok_or(TDPError::FeatureUnsupported)?;
+        // libudev caches sysattrs, including our writes. Read live caps to see firmware clamps.
+        let path = self.device.syspath().join(format!("{prefix}_cap"));
+        let value = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(TDPError::FeatureUnsupported)
+            }
+            result => result?,
+        };
+        value
+            .trim()
+            .parse()
+            .map_err(|e| TDPError::IOError(format!("{}: {e}", path.display())))
     }
 
-    /// Set the slowPPT to the given value
-    fn set_slow_ppt_cap<S>(&mut self, value: S) -> io::Result<()>
-    where
-        S: ToString + Add,
-    {
-        self.set_label_value("slowPPT", "cap", value)
-    }
-
-    /// Returns the current fastPPT value
-    fn get_fast_ppt_cap<F>(&self) -> Option<F>
-    where
-        F: FromStr,
-    {
-        self.get_label_value("fastPPT", "cap")
-    }
-
-    /// Set the fastPPT to the given value
-    fn set_fast_ppt_cap<S>(&mut self, value: S) -> io::Result<()>
-    where
-        S: ToString + Add,
-    {
-        self.set_label_value("fastPPT", "cap", value)
-    }
-
-    /// Returns the value of the attribute with the given label name found
-    /// in the `*_label` attribute. For example, if `power1_label` is "slowPPT",
-    /// and you want to get the value of `power1_cap`, you can use this method
-    /// to get the value using the label instead of the attribute name:
-    /// E.g. `self.get_label_value::<f64>("slowPPT", "cap")`
-    fn get_label_value<F>(&self, label: &str, attribute: &str) -> Option<F>
-    where
-        F: FromStr,
-    {
-        let prefix = self.label_map.get(label)?;
-        let attribute = format!("{prefix}_{attribute}");
-        let value = self.device.attribute_value(attribute)?.to_str()?;
-        value.parse().ok()
-    }
-
-    /// Similar to [Hwmon::get_label_value], this method can be used to write
-    /// a value to the attribute with the given label.
-    fn set_label_value<S>(&mut self, label: &str, attribute: &str, value: S) -> io::Result<()>
-    where
-        S: ToString,
-    {
-        let prefix = self.label_map.get(label).unwrap();
-        let attribute = format!("{prefix}_{attribute}");
+    fn write_cap(&mut self, label: &str, watts: f64) -> TDPResult<()> {
+        let prefix = self
+            .label_map
+            .get(label)
+            .ok_or(TDPError::FeatureUnsupported)?;
+        let microwatts = (watts * TDP_SCALE) as u64;
         self.device
-            .set_attribute_value(attribute, value.to_string().as_str())
+            .set_attribute_value(format!("{prefix}_cap"), microwatts.to_string().as_str())?;
+        Ok(())
     }
 }
 
@@ -197,63 +146,46 @@ impl HardwareAccess for Hwmon {
     }
 }
 
+impl PptControl for Hwmon {
+    fn targets(&mut self) -> &mut Targets {
+        &mut self.targets
+    }
+
+    fn read_tdp(&self) -> TDPResult<f64> {
+        Ok(self.read_cap("slowPPT")? as f64 / TDP_SCALE)
+    }
+
+    fn read_boost(&self) -> TDPResult<f64> {
+        let slow = self.read_cap("slowPPT")?;
+        let fast = self.read_cap("fastPPT")?;
+        Ok(fast.saturating_sub(slow) as f64 / TDP_SCALE)
+    }
+
+    fn write_base(&mut self, tdp: f64) -> TDPResult<()> {
+        self.write_cap("slowPPT", tdp)
+    }
+
+    fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
+        self.write_cap("fastPPT", tdp + boost)
+    }
+}
+
 impl TDPDevice for Hwmon {
     async fn tdp(&self) -> TDPResult<f64> {
-        let Some(value) = self.get_slow_ppt_cap::<f64>() else {
-            return Err(TDPError::FeatureUnsupported);
-        };
-
-        // 15000000 == 15
-        Ok(value / TDP_SCALE)
+        self.read_tdp()
     }
 
     async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
-        log::debug!("Setting TDP to: {value}");
-        if value < 1.0 {
-            log::warn!("Cowardly refusing to set TDP less than 1W");
-            return Err(TDPError::InvalidArgument(format!(
-                "Cowardly refusing to set TDP less than 1W: provided {value}W",
-            )));
-        }
-
-        let boost = self.boost().await?;
-        self.set_tdp_and_boost(value, boost)
+        self.change_tdp(value)
     }
 
     async fn boost(&self) -> TDPResult<f64> {
-        let Some(slow_ppt) = self.get_slow_ppt_cap::<f64>() else {
-            return Err(TDPError::FeatureUnsupported);
-        };
-        let Some(fast_ppt) = self.get_fast_ppt_cap::<f64>() else {
-            return Err(TDPError::FeatureUnsupported);
-        };
-
-        // Boost is the difference between fastPPT and slowPPT
-        let boost = (fast_ppt - slow_ppt).max(0.0);
-
-        Ok(boost / TDP_SCALE)
+        self.read_boost()
     }
 
     async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        log::debug!("Setting boost to: {value}");
-        if value < 0.0 {
-            log::warn!("Cowardly refusing to set TDP Boost less than 0W");
-            return Err(TDPError::InvalidArgument(format!(
-                "Cowardly refusing to set TDP Boost less than 0W: {}W provided",
-                value
-            )));
-        }
-
-        let Some(slow_ppt_raw) = self.get_slow_ppt_cap::<f64>() else {
-            return Err(TDPError::FeatureUnsupported);
-        };
-        let slow_ppt_scaled = slow_ppt_raw / TDP_SCALE;
-        let fast_ppt_scaled = slow_ppt_scaled + value;
-        let fast_ppt_raw = (fast_ppt_scaled * TDP_SCALE) as u64;
-
-        self.set_fast_ppt_cap(fast_ppt_raw)?;
-
-        Ok(())
+        self.read_cap("fastPPT")?;
+        self.change_boost(value)
     }
 
     async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
