@@ -94,24 +94,43 @@ mod tests {
         targets: Targets,
         observed: f64,
         allowance: f64,
-        base: f64,
+        base: Option<f64>,
         burst: Option<(f64, f64)>,
+        fail_live_read: bool,
         fail_burst: bool,
+    }
+
+    impl Device {
+        fn new(observed: f64, allowance: f64) -> Self {
+            Self {
+                observed,
+                allowance,
+                ..Self::default()
+            }
+        }
+
+        fn read_limit(&self, purpose: Read, watts: f64) -> TDPResult<f64> {
+            if self.fail_live_read && matches!(purpose, Read::ForWrite) {
+                return Err(TDPError::FailedOperation("live read failed".into()));
+            }
+            Ok(watts)
+        }
     }
 
     impl PptControl for Device {
         fn targets(&mut self) -> &mut Targets {
             &mut self.targets
         }
-        fn read_tdp(&self, _: Read) -> TDPResult<f64> {
-            Ok(self.observed)
+        fn read_tdp(&self, purpose: Read) -> TDPResult<f64> {
+            self.read_limit(purpose, self.observed)
         }
-        fn read_boost(&self, _: Read) -> TDPResult<f64> {
-            Ok(self.allowance)
+        fn read_boost(&self, purpose: Read) -> TDPResult<f64> {
+            self.read_limit(purpose, self.allowance)
         }
         fn write_base(&mut self, tdp: f64) -> TDPResult<f64> {
-            self.base = tdp.floor();
-            Ok(self.base)
+            let tdp = tdp.floor();
+            self.base = Some(tdp);
+            Ok(tdp)
         }
         fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
             if self.fail_burst {
@@ -124,11 +143,7 @@ mod tests {
 
     #[test]
     fn repeated_boost_cannot_undo_a_reduction_until_readback_catches_up() {
-        let mut d = Device {
-            observed: 55.0,
-            allowance: 5.0,
-            ..Device::default()
-        };
+        let mut d = Device::new(55.0, 5.0);
         d.change_tdp(20.8).unwrap();
         assert_eq!(d.burst.take(), Some((20.0, 5.0)));
         for boost in [0.0, 2.5] {
@@ -144,11 +159,7 @@ mod tests {
 
     #[test]
     fn only_explicit_boost_carries_over_and_only_once() {
-        let mut d = Device {
-            observed: 10.0,
-            allowance: 5.0,
-            ..Device::default()
-        };
+        let mut d = Device::new(10.0, 5.0);
         d.change_boost(0.0).unwrap();
         assert!(d.change_tdp(f64::NAN).is_err());
         d.change_tdp(20.0).unwrap();
@@ -163,10 +174,7 @@ mod tests {
 
     #[test]
     fn lower_reading_wins_without_losing_explicit_boost() {
-        let mut d = Device {
-            observed: 10.0,
-            ..Device::default()
-        };
+        let mut d = Device::new(10.0, 0.0);
         d.change_tdp(15.0).unwrap();
         d.change_boost(5.0).unwrap();
         assert_eq!(d.burst, Some((10.0, 5.0)));
@@ -176,28 +184,34 @@ mod tests {
 
     #[test]
     fn tdp_retry_repairs_partial_write_without_inheriting_a_false_boost() {
-        let mut d = Device {
-            observed: 55.0,
-            allowance: 5.0,
-            fail_burst: true,
-            ..Device::default()
-        };
+        let mut d = Device::new(55.0, 5.0);
+        d.fail_burst = true;
         assert!(d.change_tdp(20.0).is_err());
-        assert_eq!(d.base, 20.0);
-        d.allowance = 60.0 - d.base;
+        assert_eq!(d.base, Some(20.0));
+        assert!(d.targets.active());
+        d.allowance = 40.0;
         d.targets.reset();
+        assert!(d.targets.active());
         d.fail_burst = false;
         d.change_tdp(20.0).unwrap();
         assert_eq!(d.burst, Some((20.0, 5.0)));
     }
 
     #[test]
+    fn stale_telemetry_cannot_supply_either_setter() {
+        let mut d = Device::new(20.0, 5.0);
+        d.fail_live_read = true;
+        assert_eq!(d.read_tdp(Read::Telemetry).unwrap(), 20.0);
+        assert_eq!(d.read_boost(Read::Telemetry).unwrap(), 5.0);
+        assert!(d.change_tdp(15.0).is_err());
+        assert!(d.change_boost(10.0).is_err());
+        assert_eq!(d.base, None);
+        assert_eq!(d.burst, None);
+    }
+
+    #[test]
     fn rejected_boost_does_not_replace_explicit_zero() {
-        let mut d = Device {
-            observed: 20.0,
-            allowance: 5.0,
-            ..Device::default()
-        };
+        let mut d = Device::new(20.0, 5.0);
         d.change_boost(0.0).unwrap();
         d.fail_burst = true;
         assert!(d.change_boost(10.0).is_err());
@@ -208,16 +222,16 @@ mod tests {
 
     #[test]
     fn profile_reset_releases_the_ceiling_and_pending_boost() {
-        let mut d = Device {
-            observed: 30.0,
-            allowance: 5.0,
-            ..Device::default()
-        };
+        let mut d = Device::new(30.0, 5.0);
         d.change_tdp(10.0).unwrap();
+        assert!(d.targets.active());
         d.targets.reset();
+        assert!(!d.targets.active());
         d.change_boost(0.0).unwrap();
         assert_eq!(d.burst, Some((30.0, 0.0)));
+        assert!(d.targets.active());
         d.targets.reset();
+        assert!(!d.targets.active());
         d.change_tdp(15.0).unwrap();
         assert_eq!(d.burst, Some((15.0, 5.0)));
     }
@@ -225,24 +239,47 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn failed_fast_ppt_keeps_the_allowance_used_for_slow_ppt() {
-        let mut d = Device {
-            allowance: 40.0,
-            ..Device::default()
-        };
+        use super::super::ryzenadj::write_ppt_limits;
+
+        let mut d = Device::new(20.0, 40.0);
+        d.change_boost(0.0).unwrap();
+        let result = write_ppt_limits(
+            &mut d.targets,
+            20.0,
+            10.0,
+            |_| Err(TDPError::FailedOperation("slow PPT rejected".into())),
+            |_| panic!("fast PPT must not be written after slow PPT fails"),
+        );
+        assert!(matches!(
+            result,
+            Err(TDPError::FailedOperation(message)) if message == "slow PPT rejected"
+        ));
+        d.change_tdp(15.0).unwrap();
+        assert_eq!(d.burst, Some((15.0, 0.0)));
+
+        d.targets.reset();
         let mut slow = 0;
-        let result = super::super::ryzenadj::write_ppt_limits(
+        let result = write_ppt_limits(
             &mut d.targets,
             20.0,
             4.0,
-            |watts| {
-                slow = watts;
+            |milliwatts| {
+                slow = milliwatts;
                 Ok(())
             },
-            |_| Err(TDPError::FailedOperation("fast PPT rejected".into())),
+            |milliwatts| {
+                assert_eq!(milliwatts, 30_000);
+                Err(TDPError::FailedOperation("fast PPT rejected".into()))
+            },
         );
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(TDPError::FailedOperation(message)) if message == "fast PPT rejected"
+        ));
         assert_eq!(slow, 24_000);
+        assert!(d.targets.active());
         d.targets.reset();
+        assert!(d.targets.active());
         d.change_tdp(15.0).unwrap();
         assert_eq!(d.burst, Some((15.0, 4.0)));
     }

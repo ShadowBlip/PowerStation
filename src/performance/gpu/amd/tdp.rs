@@ -28,8 +28,8 @@ impl HardwareAccess for Tdp {
 }
 
 enum Limit {
-    Tdp(f64),
-    Boost(f64),
+    Tdp,
+    Boost,
 }
 
 impl Tdp {
@@ -45,7 +45,38 @@ impl Tdp {
         None
     }
 
-    fn set_ppt(&mut self, limit: Limit) -> TDPResult<()> {
+    async fn read_limit(&self, limit: Limit) -> TDPResult<f64> {
+        let read = |dev: &dyn PptControl| match limit {
+            Limit::Tdp => dev.read_tdp(Read::Telemetry),
+            Limit::Boost => dev.read_boost(Read::Telemetry),
+        };
+        if let Some(dev) = self.active_ppt() {
+            return read(dev);
+        }
+        if let Some(wmi) = &self.asus_wmi {
+            let result = match limit {
+                Limit::Tdp => wmi.tdp().await,
+                Limit::Boost => wmi.boost().await,
+            };
+            match result {
+                Ok(value) => return Ok(value),
+                Err(err) => log::warn!("Failed to read power limit using ASUS WMI: {err:?}"),
+            }
+        }
+        if let Some(hwmon) = &self.hwmon {
+            match read(hwmon) {
+                Err(TDPError::FeatureUnsupported) => {}
+                result => return result,
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(ryzenadj) = &self.ryzenadj {
+            return read(ryzenadj);
+        }
+        Err(TDPError::FeatureUnsupported)
+    }
+
+    fn set_ppt(&mut self, limit: Limit, watts: f64) -> TDPResult<()> {
         let active = self.pins_limits();
         if let Some(hwmon) = self
             .hwmon
@@ -53,8 +84,8 @@ impl Tdp {
             .filter(|hw| !active || hw.targets.active())
         {
             let result = match limit {
-                Limit::Tdp(watts) => hwmon.change_tdp(watts),
-                Limit::Boost(watts) => hwmon.set_boost(watts),
+                Limit::Tdp => hwmon.change_tdp(watts),
+                Limit::Boost => hwmon.set_boost(watts),
             };
             match result {
                 Err(TDPError::FeatureUnsupported) if !hwmon.targets.active() => {}
@@ -64,8 +95,8 @@ impl Tdp {
         #[cfg(target_arch = "x86_64")]
         if let Some(ryzenadj) = &mut self.ryzenadj {
             return match limit {
-                Limit::Tdp(watts) => ryzenadj.change_tdp(watts),
-                Limit::Boost(watts) => ryzenadj.change_boost(watts),
+                Limit::Tdp => ryzenadj.change_tdp(watts),
+                Limit::Boost => ryzenadj.change_boost(watts),
             };
         }
         Err(TDPError::FeatureUnsupported)
@@ -153,93 +184,38 @@ impl TDPDevice for Tdp {
     }
 
     async fn tdp(&self) -> TDPResult<f64> {
-        if let Some(dev) = self.active_ppt() {
-            return dev.read_tdp(Read::Telemetry);
-        }
-        log::info!("Get TDP");
-
-        // TODO: set platform profile based on % of max TDP.
-        if self.asus_wmi.is_some() {
-            let asus_wmi = self.asus_wmi.as_ref().unwrap();
-            match asus_wmi.tdp().await {
-                Ok(tdp) => {
-                    log::info!("TDP is currently {tdp}");
-                    return Ok(tdp);
-                }
-                Err(e) => {
-                    log::warn!("Failed to read current TDP using Asus WMI: {e:?}");
-                }
-            };
-        };
-
-        if let Some(hwmon) = &self.hwmon {
-            match hwmon.read_tdp(Read::Telemetry) {
-                Err(TDPError::FeatureUnsupported) => {}
-                result => return result,
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(ryzenadj) = &self.ryzenadj {
-            return ryzenadj.read_tdp(Read::Telemetry);
-        }
-        Err(TDPError::FeatureUnsupported)
+        self.read_limit(Limit::Tdp).await
     }
 
     async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
         if self.pins_limits() {
-            return self.set_ppt(Limit::Tdp(value));
+            return self.set_ppt(Limit::Tdp, value);
         }
         log::info!("Set TDP");
-        if self.asus_wmi.is_some() {
-            let asus_wmi = self.asus_wmi.as_mut().unwrap();
-            match asus_wmi.set_tdp(value).await {
-                Ok(_) => {
+        if let Some(wmi) = &self.asus_wmi {
+            match wmi.try_set_tdp(value).await {
+                Ok(true) => {
                     log::info!("TDP set to {value}");
                     return Ok(());
                 }
+                Ok(false) => {}
                 Err(e) => {
                     log::warn!("Failed to set TDP using Asus WMI: {e:?}");
+                    return Err(e);
                 }
             };
         };
 
-        self.set_ppt(Limit::Tdp(value))
+        self.set_ppt(Limit::Tdp, value)
     }
 
     async fn boost(&self) -> TDPResult<f64> {
-        if let Some(dev) = self.active_ppt() {
-            return dev.read_boost(Read::Telemetry);
-        }
-        log::info!("Get TDP Boost");
-        if self.asus_wmi.is_some() {
-            let asus_wmi = self.asus_wmi.as_ref().unwrap();
-            match asus_wmi.boost().await {
-                Ok(boost) => {
-                    log::info!("Boost is currently {boost}");
-                    return Ok(boost);
-                }
-                Err(e) => {
-                    log::warn!("Failed to read current boost using Asus WMI: {e:?}");
-                }
-            };
-        };
-
-        if let Some(hwmon) = &self.hwmon {
-            match hwmon.read_boost(Read::Telemetry) {
-                Err(TDPError::FeatureUnsupported) => {}
-                result => return result,
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(ryzenadj) = &self.ryzenadj {
-            return ryzenadj.read_boost(Read::Telemetry);
-        }
-        Err(TDPError::FeatureUnsupported)
+        self.read_limit(Limit::Boost).await
     }
 
     async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
         if self.pins_limits() {
-            return self.set_ppt(Limit::Boost(value));
+            return self.set_ppt(Limit::Boost, value);
         }
         log::info!("Set TDP Boost");
         if self.asus_wmi.is_some() {
@@ -255,7 +231,7 @@ impl TDPDevice for Tdp {
             };
         };
 
-        self.set_ppt(Limit::Boost(value))
+        self.set_ppt(Limit::Boost, value)
     }
 
     async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
