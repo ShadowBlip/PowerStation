@@ -161,6 +161,13 @@ min_tdp = 3.0
 max_tdp = 45.0
 max_boost = 1.0
 
+# Match battery and 100 W USB-C; DMI can't select 20 W on low-power USB-C or 80 W on DC.
+[[models]]
+model_name = "ONEXPLAYER X2Mini PRO"
+min_tdp = 10.0
+max_tdp = 55.0
+max_boost = 0.0
+
 # Framework Desktop
 [[models]]
 model_name = "Desktop (AMD Ryzen AI Max 300 Series)"
