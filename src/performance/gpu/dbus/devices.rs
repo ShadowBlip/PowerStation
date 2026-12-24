@@ -5,7 +5,7 @@ use tokio::sync::Mutex;
 use crate::performance::gpu::{
     amd, intel,
     interface::{GPUDevice, GPUResult},
-    tdp::{TDPDevice, TDPResult},
+    tdp::{TDPDevice, TDPError, TDPResult},
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -33,6 +33,13 @@ impl TDPDevices {
         match self {
             Self::Amd(dev) => dev.max_tdp().await,
             Self::Intel(dev) => dev.max_tdp().await,
+        }
+    }
+
+    pub fn set_tdp_and_boost(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
+        match self {
+            Self::Amd(dev) => dev.set_tdp_and_boost(tdp, boost),
+            Self::Intel(_) => Err(TDPError::FeatureUnsupported),
         }
     }
 

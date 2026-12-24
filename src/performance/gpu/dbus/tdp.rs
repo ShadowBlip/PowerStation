@@ -31,6 +31,35 @@ impl GPUTDPDBusIface {
 
 #[interface(name = "org.shadowblip.GPU.Card.TDP")]
 impl GPUTDPDBusIface {
+    /// Apply TDP and additional boost in watts without reusing the previous limits.
+    #[zbus(name = "SetTDPAndBoost")]
+    async fn set_tdp_and_boost(
+        &mut self,
+        tdp: f64,
+        boost: f64,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        let result = match self.dev.lock().await.set_tdp_and_boost(tdp, boost) {
+            Err(TDPError::FeatureUnsupported) => {
+                return Err(fdo::Error::NotSupported("Paired limits unavailable".into()));
+            }
+            Err(TDPError::InvalidArgument(err)) => return Err(fdo::Error::InvalidArgs(err)),
+            result => result,
+        };
+        // Even a failed write can change a limit. Invalidate both without stale readback.
+        if let Err(err) = fdo::Properties::properties_changed(
+            &emitter,
+            <Self as zbus::object_server::Interface>::name(),
+            Default::default(),
+            std::borrow::Cow::Borrowed(&["TDP", "Boost"]),
+        )
+        .await
+        {
+            log::warn!("Failed to invalidate TDP and Boost: {err}");
+        }
+        result.map_err(Into::into)
+    }
+
     /// Get the currently set TDP value
     #[zbus(property, name = "TDP")]
     async fn tdp(&self) -> fdo::Result<f64> {

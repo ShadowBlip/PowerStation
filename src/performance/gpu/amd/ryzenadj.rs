@@ -83,6 +83,18 @@ impl RyzenAdjTdp {
         })
     }
 
+    pub(super) fn set_tdp_and_boost(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
+        // An explicit pair supersedes any Boost property write awaiting a TDP write.
+        self.boost_target = None;
+        let (slow, fast) = ppt_limits(tdp, boost);
+        self.set_stapm_limit((tdp * 1000.0) as u32)
+            .map_err(TDPError::FailedOperation)?;
+        self.set_ppt_limit_slow(slow)
+            .map_err(TDPError::FailedOperation)?;
+        self.set_ppt_limit_fast(fast)
+            .map_err(TDPError::FailedOperation)
+    }
+
     /// Returns true if ryzenadj cannot read values from the given GPU
     fn is_unsupported_gpu(&self) -> bool {
         matches!(self.device_id.as_str(), DEV_ID_VANGOGH | DEV_ID_SEPHIROTH)
@@ -307,18 +319,7 @@ impl TDPDevice for RyzenAdjTdp {
             },
         };
 
-        // Compute PPT limits from the requested TDP. Firmware may clamp STAPM
-        // to a lower value, so using STAPM readback after the write would also
-        // lower the slow/fast PPT targets.
-        let limit: u32 = (value * 1000.0) as u32;
-        let (slow_ppt_limit, fast_ppt_limit) = ppt_limits(value, boost);
-
-        // Update STAPM and the slow/fast PPT limits as one logical operation.
-        RyzenAdjTdp::set_stapm_limit(self, limit).map_err(TDPError::FailedOperation)?;
-        RyzenAdjTdp::set_ppt_limit_slow(self, slow_ppt_limit).map_err(TDPError::FailedOperation)?;
-        RyzenAdjTdp::set_ppt_limit_fast(self, fast_ppt_limit).map_err(TDPError::FailedOperation)?;
-
-        Ok(())
+        self.set_tdp_and_boost(value, boost)
     }
 
     async fn boost(&self) -> TDPResult<f64> {

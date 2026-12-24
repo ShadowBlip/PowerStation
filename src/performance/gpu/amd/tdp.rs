@@ -27,6 +27,40 @@ impl HardwareAccess for Tdp {
 }
 
 impl Tdp {
+    pub fn set_tdp_and_boost(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
+        if self.asus_wmi.is_some() {
+            return Err(TDPError::FeatureUnsupported);
+        }
+        let bounds = self
+            .hardware
+            .as_ref()
+            .ok_or_else(|| TDPError::FailedOperation("No hardware limits available".into()))?;
+        if !tdp.is_finite() || tdp < 1.0 || !(bounds.min_tdp..=bounds.max_tdp).contains(&tdp) {
+            return Err(TDPError::InvalidArgument(format!(
+                "TDP {tdp} W outside device range {}–{} W",
+                bounds.min_tdp, bounds.max_tdp
+            )));
+        }
+        if !boost.is_finite() || !(0.0..=bounds.max_boost).contains(&boost) {
+            return Err(TDPError::InvalidArgument(format!(
+                "Boost {boost} W outside device range 0–{} W",
+                bounds.max_boost
+            )));
+        }
+
+        // Select before writing. A backend error may leave some limits applied.
+        if let Some(hwmon) = &mut self.hwmon {
+            if hwmon.has_ppt_caps()? {
+                return hwmon.set_tdp_and_boost(tdp, boost);
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(ryzenadj) = &mut self.ryzenadj {
+            return ryzenadj.set_tdp_and_boost(tdp, boost);
+        }
+        Err(TDPError::FeatureUnsupported)
+    }
+
     pub async fn new(path: &str, device_id: &str) -> Tdp {
         let asus_wmi = match AsusWmi::new().await {
             Some(asus_wmi) => {
@@ -423,5 +457,46 @@ impl TDPDevice for Tdp {
         Err(TDPError::FailedOperation(
             "No TDP Interface available to list available power profiles.".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_pairs_are_rejected_before_trying_a_backend() {
+        let mut device = Tdp {
+            asus_wmi: None,
+            acpi: None,
+            #[cfg(target_arch = "x86_64")]
+            ryzenadj: None,
+            hwmon: None,
+            hardware: Some(Hardware {
+                min_tdp: 10.0,
+                max_tdp: 55.0,
+                max_boost: 0.0,
+            }),
+        };
+        for (tdp, boost) in [
+            (9.0, 0.0),
+            (56.0, 0.0),
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 0.0),
+            (30.0, f64::NAN),
+            (30.0, -1.0),
+            (30.0, 1.0),
+        ] {
+            assert!(matches!(
+                device.set_tdp_and_boost(tdp, boost),
+                Err(TDPError::InvalidArgument(_))
+            ));
+        }
+        for tdp in [10.0, 55.0] {
+            assert!(matches!(
+                device.set_tdp_and_boost(tdp, 0.0),
+                Err(TDPError::FeatureUnsupported)
+            ));
+        }
     }
 }

@@ -85,6 +85,32 @@ impl Hwmon {
         Ok(hwmon)
     }
 
+    pub(super) fn has_ppt_caps(&self) -> io::Result<bool> {
+        for label in ["slowPPT", "fastPPT"] {
+            let Some(prefix) = self.label_map.get(label) else {
+                return Ok(false);
+            };
+            if !self
+                .device
+                .syspath()
+                .join(format!("{prefix}_cap"))
+                .try_exists()?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn set_tdp_and_boost(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
+        let slow = (tdp * TDP_SCALE) as u64;
+        let fast = slow + (boost * TDP_SCALE) as u64;
+        self.set_slow_ppt_cap(slow)?;
+        self.set_fast_ppt_cap(fast).map_err(|err| {
+            TDPError::IOError(format!("Failed to set fast PPT after slow PPT: {err}"))
+        })
+    }
+
     /// Returns the detected TDP limits
     fn get_limits(device: &Device, label_map: &HashMap<String, String>) -> Option<Hardware> {
         let prefix = label_map.get("fastPPT")?;
@@ -190,17 +216,8 @@ impl TDPDevice for Hwmon {
             )));
         }
 
-        // Get the current boost value before updating. We will
-        // use this value to also adjust the Fast PPT Limit. boost() returns
-        // watts, so scale it to microwatts like the other values.
-        let boost = (self.boost().await? * TDP_SCALE) as u64;
-        let slow_ppt = (value * TDP_SCALE) as u64; // 15 == 15000000
-        let fast_ppt = (value * TDP_SCALE) as u64 + boost;
-
-        self.set_slow_ppt_cap(slow_ppt)?;
-        self.set_fast_ppt_cap(fast_ppt)?;
-
-        Ok(())
+        let boost = self.boost().await?;
+        self.set_tdp_and_boost(value, boost)
     }
 
     async fn boost(&self) -> TDPResult<f64> {
