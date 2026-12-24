@@ -116,6 +116,9 @@ impl GPUTDPDBusIface {
         value: f64,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
+        if !value.is_finite() {
+            return Err(fdo::Error::InvalidArgs(format!("Invalid Boost: {value} W")));
+        }
         let (result, switched) = {
             let mut device = self.dev.lock().await;
             let pinned = device.pins_limits();
@@ -194,73 +197,128 @@ impl GPUTDPDBusIface {
 mod tests {
     use super::*;
     use crate::performance::gpu::intel::tdp::Tdp;
-    use std::{collections::HashMap, fs, process::Stdio, time::Duration};
+    use std::{
+        fs,
+        pin::Pin,
+        process::Stdio,
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
     use tokio::{
         io::{AsyncBufReadExt, BufReader},
         process::Command,
     };
     use zbus::{
-        connection::Builder,
-        export::futures_core::Stream,
-        zvariant::{OwnedValue, Value},
+        connection::Builder, export::futures_core::Stream, object_server::Interface,
+        zvariant::Value,
     };
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn intel_boost_write_succeeds_without_readback_or_invalidating_tdp(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let package = tempfile::tempdir()?;
-        fs::write(
-            package.path().join("constraint_0_power_limit_uw"),
-            "15000000",
-        )?;
-        // The write succeeds, but reading the peak limit back produces no value.
-        std::os::unix::fs::symlink(
-            "/dev/null",
-            package.path().join("constraint_1_power_limit_uw"),
-        )?;
-        let dev = TDPDevices::Intel(Tdp::with_package_domain(package.path().to_owned()));
-        let iface = GPUTDPDBusIface::new(Arc::new(Mutex::new(dev)));
+    async fn set_limit(
+        properties: &fdo::PropertiesProxy<'_>,
+        signals: &mut fdo::PropertiesChangedStream,
+        name: &str,
+        value: f64,
+        expected: &[&str],
+    ) -> fdo::Result<()> {
+        let interface = GPUTDPDBusIface::name();
+        let result = properties
+            .set(interface.clone(), name, Value::from(value))
+            .await;
 
-        let mut bus = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut address = String::new();
-        BufReader::new(bus.stdout.take().unwrap())
-            .read_line(&mut address)
-            .await?;
-        let server = Builder::address(address.trim())?
-            .serve_at("/card", iface)?
-            .build()
-            .await?;
-        let client = Builder::address(address.trim())?.build().await?;
-        let properties = zbus::Proxy::new(
-            &client,
-            server.unique_name().unwrap().as_str(),
-            "/card",
-            "org.freedesktop.DBus.Properties",
-        )
-        .await?;
-        let mut signals = properties.receive_signal("PropertiesChanged").await?;
-        let tdp = "org.shadowblip.GPU.Card.TDP";
-        let _: () = properties
-            .call("Set", &(tdp, "Boost", Value::from(5.0)))
-            .await?;
-        assert!(properties
-            .call::<_, _, OwnedValue>("Get", &(tdp, "Boost"))
-            .await
-            .is_err());
-        let signal = std::future::poll_fn(|cx| std::pin::Pin::new(&mut signals).poll_next(cx));
-        let msg = tokio::time::timeout(Duration::from_secs(5), signal)
-            .await?
-            .unwrap();
-        let (interface, values, invalidated): (String, HashMap<String, OwnedValue>, Vec<String>) =
-            msg.body().deserialize()?;
-        assert_eq!(interface, tdp);
-        assert!(values.is_empty());
-        assert_eq!(invalidated, ["Boost"]);
-        bus.kill().await?;
-        Ok(())
+        // The client queues the service's signals before receiving its Set reply.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut invalidated = Vec::new();
+        loop {
+            match Pin::new(&mut *signals).poll_next(&mut cx) {
+                Poll::Ready(Some(signal)) => {
+                    let args = signal.args()?;
+                    assert_eq!(args.interface_name(), &interface);
+                    assert!(args.changed_properties().is_empty());
+                    invalidated.extend(
+                        args.invalidated_properties()
+                            .iter()
+                            .map(|name| name.to_string()),
+                    );
+                }
+                Poll::Ready(None) => panic!("PropertiesChanged stream closed"),
+                Poll::Pending => break,
+            }
+        }
+        invalidated.sort_unstable();
+        assert_eq!(
+            invalidated.as_slice(),
+            expected,
+            "setting {name} to {value}"
+        );
+        result
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn intel_power_limit_writes_invalidate_without_readback(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let package = tempfile::tempdir()?;
+            let pl1 = package.path().join("constraint_0_power_limit_uw");
+            let pl2 = package.path().join("constraint_1_power_limit_uw");
+            fs::write(&pl1, "15000000")?;
+            fs::write(&pl2, "15000000")?;
+            let assert_limits = |base: &str, peak: &str| -> std::io::Result<()> {
+                assert_eq!(fs::read_to_string(&pl1)?, base);
+                assert_eq!(fs::read_to_string(&pl2)?, peak);
+                Ok(())
+            };
+            let dev = TDPDevices::Intel(Tdp::with_package_domain(package.path().to_owned()));
+            let iface = GPUTDPDBusIface::new(Arc::new(Mutex::new(dev)));
+
+            let mut bus = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut address = String::new();
+            BufReader::new(bus.stdout.take().unwrap())
+                .read_line(&mut address)
+                .await?;
+            let server = Builder::address(address.trim())?
+                .serve_at("/card", iface)?
+                .build()
+                .await?;
+            let client = Builder::address(address.trim())?.build().await?;
+            let properties =
+                fdo::PropertiesProxy::new(&client, server.unique_name().unwrap().as_str(), "/card")
+                    .await?;
+            let mut signals = properties.receive_properties_changed().await?;
+
+            set_limit(&properties, &mut signals, "Boost", 5.0, &["Boost"]).await?;
+            assert_limits("15000000", "20000000")?;
+
+            set_limit(&properties, &mut signals, "TDP", 12.0, &["Boost", "TDP"]).await?;
+            assert_limits("12000000", "17000000")?;
+
+            for name in ["TDP", "Boost"] {
+                for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                    let error = set_limit(&properties, &mut signals, name, value, &[])
+                        .await
+                        .expect_err("nonfinite limit was accepted");
+                    assert!(matches!(error, fdo::Error::InvalidArgs(_)), "{error}");
+                    assert_limits("12000000", "17000000")?;
+                }
+            }
+
+            // Keep PL2 writable but unreadable as a number throughout the Set.
+            fs::remove_file(&pl2)?;
+            std::os::unix::fs::symlink("/dev/null", &pl2)?;
+            set_limit(&properties, &mut signals, "Boost", 5.0, &["Boost"]).await?;
+            let error = properties
+                .get(GPUTDPDBusIface::name(), "Boost")
+                .await
+                .expect_err("Boost was readable from /dev/null");
+            assert!(matches!(error, fdo::Error::Failed(_)), "{error}");
+
+            bus.kill().await?;
+            Ok(())
+        })
+        .await
+        .expect("private D-Bus test timed out")
     }
 }
