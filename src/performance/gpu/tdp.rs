@@ -28,6 +28,11 @@ pub trait HardwareAccess {
 }
 
 pub trait TDPDevice: Sync + Send + HardwareAccess {
+    /// Whether pending limit writes pin subsequent reads to a particular backend.
+    fn pins_limits(&self) -> bool {
+        false
+    }
+
     async fn tdp(&self) -> TDPResult<f64>;
     async fn set_tdp(&mut self, value: f64) -> TDPResult<()>;
     async fn boost(&self) -> TDPResult<f64>;

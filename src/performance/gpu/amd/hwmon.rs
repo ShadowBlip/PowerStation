@@ -85,6 +85,29 @@ impl Hwmon {
         Ok(hwmon)
     }
 
+    pub(super) fn read_cap(&self, label: &str) -> TDPResult<u64> {
+        let prefix = self
+            .label_map
+            .get(label)
+            .ok_or(TDPError::FeatureUnsupported)?;
+        // libudev caches sysattrs, including our writes. Read live caps to see firmware clamps.
+        let path = self.device.syspath().join(format!("{prefix}_cap"));
+        let value = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(TDPError::FeatureUnsupported)
+            }
+            result => result?,
+        };
+        // amdgpu emits a lone newline when the cap is unavailable.
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(TDPError::FeatureUnsupported);
+        }
+        value
+            .parse()
+            .map_err(|e| TDPError::IOError(format!("{}: {e}", path.display())))
+    }
+
     /// Returns the detected TDP limits
     fn get_limits(device: &Device, label_map: &HashMap<String, String>) -> Option<Hardware> {
         let prefix = label_map.get("fastPPT")?;

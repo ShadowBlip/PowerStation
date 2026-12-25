@@ -11,6 +11,7 @@ use super::ryzenadj::RyzenAdjTdp;
 
 /// Implementation of TDP control for AMD GPUs
 pub struct Tdp {
+    selected: Option<Backend>,
     asus_wmi: Option<AsusWmi>,
     acpi: Option<Acpi>,
     #[cfg(target_arch = "x86_64")]
@@ -83,6 +84,7 @@ impl Tdp {
         };
 
         Tdp {
+            selected: None,
             asus_wmi,
             acpi,
             #[cfg(target_arch = "x86_64")]
@@ -93,193 +95,122 @@ impl Tdp {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Limit {
+    Tdp,
+    Boost,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Backend {
+    Hwmon,
+    #[cfg(target_arch = "x86_64")]
+    RyzenAdj,
+}
+
+impl Tdp {
+    async fn read_limit(&self, limit: Limit) -> TDPResult<f64> {
+        if !self.pins_limits() {
+            if let Some(wmi) = &self.asus_wmi {
+                let result = match limit {
+                    Limit::Tdp => wmi.tdp().await,
+                    Limit::Boost => wmi.boost().await,
+                };
+                match result {
+                    Ok(value) => return Ok(value),
+                    Err(err) => log::warn!("Failed to read power limit using ASUS WMI: {err:?}"),
+                }
+            }
+        }
+        if let Some(hwmon) = self.hwmon.as_ref().filter(|_| self.uses_hwmon()) {
+            let result = match limit {
+                Limit::Tdp => hwmon.tdp().await,
+                Limit::Boost => hwmon.boost().await,
+            };
+            match result {
+                Err(TDPError::FeatureUnsupported) if self.selected.is_none() => {}
+                result => return result,
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(dev) = &self.ryzenadj {
+            return match limit {
+                Limit::Tdp => dev.tdp().await,
+                Limit::Boost => dev.boost().await,
+            };
+        }
+        Err(TDPError::FeatureUnsupported)
+    }
+
+    fn uses_hwmon(&self) -> bool {
+        matches!(self.selected, None | Some(Backend::Hwmon))
+    }
+
+    async fn write_limit(&mut self, limit: Limit, value: f64) -> TDPResult<()> {
+        if !self.pins_limits() {
+            if let Some(wmi) = &mut self.asus_wmi {
+                let written = match limit {
+                    Limit::Tdp => wmi.try_set_tdp(value).await?,
+                    Limit::Boost => wmi.try_set_boost(value).await?,
+                };
+                if written {
+                    return Ok(());
+                }
+            }
+        }
+
+        // Once an alternative writes, don't read a stale ASUS SPL or retry a
+        // failed write through a device with a different definition of boost.
+        let use_hwmon = self.uses_hwmon();
+        if let Some(dev) = self.hwmon.as_mut().filter(|_| use_hwmon) {
+            let result = match limit {
+                Limit::Tdp => dev.set_tdp(value).await,
+                // Some GPUs expose slow PPT but have no fast PPT control.
+                Limit::Boost if self.selected.is_none() => match dev.read_cap("fastPPT") {
+                    Ok(_) => dev.set_boost(value).await,
+                    Err(err) => Err(err),
+                },
+                Limit::Boost => dev.set_boost(value).await,
+            };
+            if dev.pins_limits() || (self.asus_wmi.is_some() && result.is_ok()) {
+                self.selected = Some(Backend::Hwmon);
+            }
+            match result {
+                Err(TDPError::FeatureUnsupported) if self.selected.is_none() => {}
+                result => return result,
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(dev) = &mut self.ryzenadj {
+            let result = match limit {
+                Limit::Tdp => dev.set_tdp(value).await,
+                Limit::Boost => dev.set_boost(value).await,
+            };
+            if dev.pins_limits() || (self.asus_wmi.is_some() && result.is_ok()) {
+                self.selected = Some(Backend::RyzenAdj);
+            }
+            return result;
+        }
+        Err(TDPError::FeatureUnsupported)
+    }
+}
+
 impl TDPDevice for Tdp {
+    fn pins_limits(&self) -> bool {
+        self.selected.is_some()
+    }
+
     async fn tdp(&self) -> TDPResult<f64> {
-        log::info!("Get TDP");
-
-        // TODO: set platform profile based on % of max TDP.
-        if self.asus_wmi.is_some() {
-            let asus_wmi = self.asus_wmi.as_ref().unwrap();
-            match asus_wmi.tdp().await {
-                Ok(tdp) => {
-                    log::info!("TDP is currently {tdp}");
-                    return Ok(tdp);
-                }
-                Err(e) => {
-                    log::warn!("Failed to read current TDP using Asus WMI: {e:?}");
-                }
-            };
-        };
-
-        // TODO: set platform profile based on % of max TDP.
-        if let Some(hwmon) = self.hwmon.as_ref() {
-            match hwmon.tdp().await {
-                Ok(tdp) => {
-                    log::info!("TDP is currently {tdp}");
-                    return Ok(tdp);
-                }
-                Err(e) => {
-                    log::warn!("Failed to read current TDP using hwmon: {e:?}");
-                }
-            };
-        }
-
-        // TODO: set platform profile based on % of max TDP.
-        #[cfg(target_arch = "x86_64")]
-        if self.ryzenadj.is_some() {
-            let ryzenadj = self.ryzenadj.as_ref().unwrap();
-            match ryzenadj.tdp().await {
-                Ok(tdp) => {
-                    log::info!("TDP is currently {tdp}");
-                    return Ok(tdp);
-                }
-                Err(e) => {
-                    log::warn!("Failed to read current TDP using RyzenAdj: {e:?}");
-                }
-            };
-        };
-
-        Err(TDPError::FailedOperation(
-            "No TDP Interface available to read TDP.".into(),
-        ))
+        self.read_limit(Limit::Tdp).await
     }
-
     async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
-        log::info!("Set TDP");
-        if self.asus_wmi.is_some() {
-            let asus_wmi = self.asus_wmi.as_mut().unwrap();
-            match asus_wmi.set_tdp(value).await {
-                Ok(_) => {
-                    log::info!("TDP set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set TDP using Asus WMI: {e:?}");
-                }
-            };
-        };
-
-        if let Some(hwmon) = self.hwmon.as_mut() {
-            match hwmon.set_tdp(value).await {
-                Ok(tdp) => {
-                    log::info!("TDP set to {value}");
-                    return Ok(tdp);
-                }
-                Err(e) => {
-                    log::warn!("Failed to set TDP using hwmon: {e:?}");
-                }
-            };
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        if self.ryzenadj.is_some() {
-            let ryzenadj = self.ryzenadj.as_mut().unwrap();
-            match ryzenadj.set_tdp(value).await {
-                Ok(_) => {
-                    log::info!("TDP set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set TDP using RyzenAdj: {e:?}");
-                }
-            };
-        };
-
-        Err(TDPError::FailedOperation(
-            "No TDP Interface available to set TDP.".into(),
-        ))
+        self.write_limit(Limit::Tdp, value).await
     }
-
     async fn boost(&self) -> TDPResult<f64> {
-        log::info!("Get TDP Boost");
-        if self.asus_wmi.is_some() {
-            let asus_wmi = self.asus_wmi.as_ref().unwrap();
-            match asus_wmi.boost().await {
-                Ok(boost) => {
-                    log::info!("Boost is currently {boost}");
-                    return Ok(boost);
-                }
-                Err(e) => {
-                    log::warn!("Failed to read current boost using Asus WMI: {e:?}");
-                }
-            };
-        };
-
-        if let Some(hwmon) = self.hwmon.as_ref() {
-            match hwmon.boost().await {
-                Ok(boost) => {
-                    log::info!("Boost is currently {boost}");
-                    return Ok(boost);
-                }
-                Err(e) => {
-                    log::warn!("Failed to read current boost using hwmon: {e:?}");
-                }
-            };
-        };
-
-        #[cfg(target_arch = "x86_64")]
-        if self.ryzenadj.is_some() {
-            let ryzenadj = self.ryzenadj.as_ref().unwrap();
-            match ryzenadj.boost().await {
-                Ok(boost) => {
-                    log::info!("Boost is currently {boost}");
-                    return Ok(boost);
-                }
-                Err(e) => {
-                    log::warn!("Failed to read current boost using RyzenAdj: {e:?}");
-                }
-            };
-        };
-
-        Err(TDPError::FailedOperation(
-            "No TDP Interface available to read boost.".into(),
-        ))
+        self.read_limit(Limit::Boost).await
     }
-
     async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        log::info!("Set TDP Boost");
-        if self.asus_wmi.is_some() {
-            let asus_wmi = self.asus_wmi.as_mut().unwrap();
-            match asus_wmi.set_boost(value).await {
-                Ok(_) => {
-                    log::info!("Boost set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set boost using Asus WMI: {e:?}");
-                }
-            };
-        };
-
-        if let Some(hwmon) = self.hwmon.as_mut() {
-            match hwmon.set_boost(value).await {
-                Ok(_) => {
-                    log::info!("Boost set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set boost using hwmon: {e:?}");
-                }
-            };
-        };
-
-        #[cfg(target_arch = "x86_64")]
-        if self.ryzenadj.is_some() {
-            let ryzenadj = self.ryzenadj.as_mut().unwrap();
-            match ryzenadj.set_boost(value).await {
-                Ok(_) => {
-                    log::info!("Boost set to {value}");
-                    return Ok(());
-                }
-                Err(e) => {
-                    log::warn!("Failed to set boost using RyzenAdj: {e:?}");
-                }
-            };
-        };
-
-        Err(TDPError::FailedOperation(
-            "No TDP Interface available to set boost.".into(),
-        ))
+        self.write_limit(Limit::Boost, value).await
     }
 
     async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
