@@ -30,10 +30,12 @@ impl Targets {
         requested: String,
         apply: impl FnOnce(&str) -> TDPResult<()>,
     ) -> TDPResult<bool> {
+        // AC power can change the hardware profile without a RyzenAdj readback.
+        // The last selection tells us whether to reset limits, not whether to write.
+        apply(&requested)?;
         if known.as_ref() == Some(&requested) {
             return Ok(false);
         }
-        apply(&requested)?;
         *known = Some(requested);
         self.reset();
         Ok(true)
@@ -271,7 +273,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn reselecting_a_known_profile_does_not_undo_a_tdp_reduction() {
+    fn reselecting_restores_the_profile_without_undoing_a_tdp_reduction() {
         let mut known = None;
         let profile = "power-saving";
         let mut d = Device::new(55.0, 5.0);
@@ -280,10 +282,15 @@ mod tests {
             .change_profile(&mut known, profile.into(), |_| Ok(()))
             .unwrap());
         d.change_tdp(20.0).unwrap();
+        let mut active = String::from("max-performance");
         assert!(!d
             .targets
-            .change_profile(&mut known, profile.into(), |_| unreachable!())
+            .change_profile(&mut known, profile.into(), |name| {
+                active = name.to_owned();
+                Ok(())
+            })
             .unwrap());
+        assert_eq!(active, profile);
         d.change_boost(0.0).unwrap();
         assert_eq!(d.burst, Some((20.0, 0.0)));
     }
