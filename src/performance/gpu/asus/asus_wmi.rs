@@ -12,11 +12,52 @@ impl From<PlatformError> for TDPError {
     }
 }
 
+fn read_error(err: PlatformError) -> TDPError {
+    match err {
+        PlatformError::AttrNotFound(_) | PlatformError::NotSupported => {
+            TDPError::FeatureUnsupported
+        }
+        PlatformError::Io(e) | PlatformError::Udev(_, e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENODEV) =>
+        {
+            TDPError::FeatureUnsupported
+        }
+        err => err.into(),
+    }
+}
+
+/// Only a missing pre-write control permits fallback. Once SPL changes, the
+/// difference between SPL and SPPT is unreliable until boost is restored.
+async fn try_write_spl<F: std::future::Future<Output = TDPResult<()>>>(
+    retry: &mut Option<f64>,
+    allowance: impl std::future::Future<Output = TDPResult<f64>>,
+    write_spl: impl FnOnce() -> TDPResult<()>,
+    restore_boost: impl FnOnce(f64) -> F,
+) -> TDPResult<bool> {
+    let boost = match *retry {
+        Some(boost) => boost,
+        None => match allowance.await {
+            Err(TDPError::FeatureUnsupported) => return Ok(false),
+            result => result?,
+        },
+    };
+    write_spl()?;
+    *retry = Some(boost);
+    restore_boost(boost).await.map_err(|err| {
+        TDPError::FailedOperation(format!("SPL changed, but restoring boost failed: {err:?}"))
+    })?;
+    *retry = None;
+    Ok(true)
+}
+
 /// Implementation of asus-wmi sysfs
 /// See https://www.kernel.org/doc/html/v6.8-rc4/admin-guide/abi-testing.html#abi-sys-devices-platform-platform-ppt-apu-sppt
 pub struct AsusWmi {
+    retry_boost: Option<f64>,
     attributes: FirmwareAttributes,
     platform: RogPlatform,
+    has_limits: bool,
 }
 
 impl AsusWmi {
@@ -26,9 +67,15 @@ impl AsusWmi {
             Ok(platform) => {
                 log::info!("Module asus-wmi found");
                 let attributes = FirmwareAttributes::new();
+                // Legacy probes enumerate sysfs attributes. Cache support, not wattages.
+                let has_limits = (attributes.ppt_pl1_spl().is_some() || platform.has_ppt_pl1_spl())
+                    && (attributes.ppt_platform_sppt().is_some()
+                        || platform.has_ppt_platform_sppt());
                 Some(Self {
+                    retry_boost: None,
                     attributes,
                     platform,
+                    has_limits,
                 })
             }
             Err(err) => {
@@ -40,45 +87,44 @@ impl AsusWmi {
 
     /// Returns the currently set STAPM value
     pub async fn tdp(&self) -> TDPResult<f64> {
-        let attr = self
-            .attributes
-            .attributes()
-            .iter()
-            .find(|a| a.name() == "ppt_pl1_spl");
+        let attr = self.attributes.ppt_pl1_spl();
         let Some(attr) = attr else {
-            return Ok(self.platform.get_ppt_pl1_spl()? as f64);
+            return Ok(self.platform.get_ppt_pl1_spl().map_err(read_error)? as f64);
         };
 
-        match attr.current_value() {
-            Ok(attr_value) => match attr_value {
-                AttrValue::Integer(value) => Ok(value as f64),
-                _ => Err(TDPError::FailedOperation("Failed to read SPL.".to_string())),
-            },
-            Err(e) => {
-                let err = format!("Failed to read SPL: {e:?}");
-                Err(TDPError::FailedOperation(err))
-            }
+        match attr.current_value().map_err(read_error)? {
+            AttrValue::Integer(value) => Ok(value as f64),
+            _ => Err(TDPError::FailedOperation("Failed to read SPL.".into())),
         }
     }
 
-    /// Sets STAPM to the given value and adjusts the SPPT/FPPT to maintaing the current boost
-    /// ratio
-    pub async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
-        if value < 1.0 || value > u8::MAX as f64 {
+    pub async fn try_set_tdp(&mut self, value: f64) -> TDPResult<bool> {
+        if !value.is_finite() || value < 1.0 {
             return Err(TDPError::InvalidArgument(
-                "Value must be between 1 and 255".to_string(),
+                "TDP must be finite and at least 1 W".to_string(),
             ));
         }
+        if !self.has_limits {
+            return Ok(false);
+        }
 
-        // Get the current Boost value
-        let boost = self.boost().await?;
+        let mut retry = self.retry_boost;
+        let result = try_write_spl(
+            &mut retry,
+            self.boost(),
+            || self.set_spl(value),
+            |boost| self.write_boost(boost),
+        )
+        .await;
+        self.retry_boost = retry;
+        result
+    }
 
-        // Set the STAPM value to the given TDP value
-        let attr = self
-            .attributes
-            .attributes()
-            .iter()
-            .find(|a| a.name() == "ppt_pl1_spl");
+    fn set_spl(&self, value: f64) -> TDPResult<()> {
+        if value > u8::MAX as f64 {
+            return Err(TDPError::InvalidArgument("SPL cannot exceed 255 W".into()));
+        }
+        let attr = self.attributes.ppt_pl1_spl();
 
         if let Some(attr) = attr {
             let val = AttrValue::Integer(value as i32);
@@ -96,48 +142,21 @@ impl AsusWmi {
             self.platform.set_ppt_pl1_spl(value as u8)?;
         }
 
-        // Set the boost back to the expected value with the new TDP
-        self.set_boost(boost).await?;
-
         Ok(())
     }
 
     /// Returns the current difference between STAPM and SPPT
     pub async fn boost(&self) -> TDPResult<f64> {
-        let stapm = match self.tdp().await {
-            Ok(val) => val,
-            Err(e) => {
-                return Err(e);
-            }
-        };
+        let stapm = self.tdp().await?;
 
-        let attr = self
-            .attributes
-            .attributes()
-            .iter()
-            .find(|a| a.name() == "ppt_platform_sppt");
+        let attr = self.attributes.ppt_platform_sppt();
 
-        let slow_ppt = {
-            if let Some(attr) = attr {
-                match attr.current_value() {
-                    Ok(attr_value) => match attr_value {
-                        AttrValue::Integer(value) => value as f64,
-                        _ => {
-                            return Err(TDPError::FailedOperation(
-                                "Failed to read SPPT.".to_string(),
-                            ))
-                        }
-                    },
-                    Err(_) => {
-                        return Err(TDPError::FailedOperation(
-                            "Failed to read SPPT.".to_string(),
-                        ))
-                    }
-                }
-                //
-            } else {
-                self.platform.get_ppt_platform_sppt()? as f64
-            }
+        let slow_ppt = match attr {
+            Some(attr) => match attr.current_value().map_err(read_error)? {
+                AttrValue::Integer(value) => value as f64,
+                _ => return Err(TDPError::FailedOperation("Failed to read SPPT.".into())),
+            },
+            None => self.platform.get_ppt_platform_sppt().map_err(read_error)? as f64,
         };
 
         let boost = slow_ppt - stapm;
@@ -145,15 +164,23 @@ impl AsusWmi {
         Ok(boost)
     }
 
-    /// Sets SPPT and FPPT to the current STAPM plus the given value
-    pub async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        let stapm = match self.tdp().await {
-            Ok(val) => val,
-            Err(e) => {
-                return Err(e);
+    pub async fn try_set_boost(&mut self, value: f64) -> TDPResult<bool> {
+        if !self.has_limits {
+            return Ok(false);
+        }
+        match self.write_boost(value).await {
+            Ok(()) => {
+                self.retry_boost = None;
+                Ok(true)
             }
-        };
-        if (stapm + value) < 1.0 || (stapm + value) > u8::MAX as f64 {
+            Err(TDPError::FeatureUnsupported) if self.retry_boost.is_none() => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_boost(&self, value: f64) -> TDPResult<()> {
+        let stapm = self.tdp().await?;
+        if !(1.0..=u8::MAX as f64).contains(&(stapm + value)) {
             return Err(TDPError::InvalidArgument(
                 "Combined TDP + Boost value must be between 1 and 255".to_string(),
             ));
@@ -161,11 +188,7 @@ impl AsusWmi {
         let sppt_val = (stapm + value) as i32;
 
         // ppt_platform_sppt will set sppt to value and fppt to value + 25%
-        let attr = self
-            .attributes
-            .attributes()
-            .iter()
-            .find(|a| a.name() == "ppt_platform_sppt");
+        let attr = self.attributes.ppt_platform_sppt();
         let Some(attr) = attr else {
             return Ok(self.platform.set_ppt_platform_sppt(sppt_val as u8)?);
         };

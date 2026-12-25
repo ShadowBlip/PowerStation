@@ -1,10 +1,12 @@
-use std::{collections::HashMap, fs, io, ops::Add, path::PathBuf, str::FromStr};
+use std::{collections::HashMap, fs, io, path::PathBuf};
 
 use udev::Device;
 
+use super::ppt::{PptControl, Read, Targets};
+
 use crate::performance::gpu::{
     platform::hardware::Hardware,
-    tdp::{HardwareAccess, TDPDevice, TDPError, TDPResult},
+    tdp::{HardwareAccess, TDPError, TDPResult},
 };
 
 /// Amount to scale the TDP values by. E.g. 15 == 15000000
@@ -16,6 +18,7 @@ pub struct Hwmon {
     hardware: Option<Hardware>,
     /// Udev device used to set/get sysfs properties
     device: Device,
+    pub(super) targets: Targets,
     /// Mapping of attribute labels to their attribute path. In the hwmon
     /// interface there are typically "*_label" attributes which name a particular
     /// set of attributes that denotes its function. For example, an interface
@@ -79,10 +82,34 @@ impl Hwmon {
         let hwmon = Self {
             hardware,
             device,
+            targets: Targets::default(),
             label_map,
         };
 
         Ok(hwmon)
+    }
+
+    pub(super) fn read_cap(&self, label: &str) -> TDPResult<u64> {
+        let prefix = self
+            .label_map
+            .get(label)
+            .ok_or(TDPError::FeatureUnsupported)?;
+        // libudev caches sysattrs, including our writes. Read live caps to see firmware clamps.
+        let path = self.device.syspath().join(format!("{prefix}_cap"));
+        let value = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(TDPError::FeatureUnsupported)
+            }
+            result => result?,
+        };
+        // amdgpu emits a lone newline when the cap is unavailable.
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(TDPError::FeatureUnsupported);
+        }
+        value
+            .parse()
+            .map_err(|e| TDPError::IOError(format!("{}: {e}", path.display())))
     }
 
     /// Returns the detected TDP limits
@@ -105,63 +132,27 @@ impl Hwmon {
         Some(hardware)
     }
 
-    /// Returns the current slowPPT value
-    fn get_slow_ppt_cap<F>(&self) -> Option<F>
-    where
-        F: FromStr,
-    {
-        self.get_label_value("slowPPT", "cap")
-    }
-
-    /// Set the slowPPT to the given value
-    fn set_slow_ppt_cap<S>(&mut self, value: S) -> io::Result<()>
-    where
-        S: ToString + Add,
-    {
-        self.set_label_value("slowPPT", "cap", value)
-    }
-
-    /// Returns the current fastPPT value
-    fn get_fast_ppt_cap<F>(&self) -> Option<F>
-    where
-        F: FromStr,
-    {
-        self.get_label_value("fastPPT", "cap")
-    }
-
-    /// Set the fastPPT to the given value
-    fn set_fast_ppt_cap<S>(&mut self, value: S) -> io::Result<()>
-    where
-        S: ToString + Add,
-    {
-        self.set_label_value("fastPPT", "cap", value)
-    }
-
-    /// Returns the value of the attribute with the given label name found
-    /// in the `*_label` attribute. For example, if `power1_label` is "slowPPT",
-    /// and you want to get the value of `power1_cap`, you can use this method
-    /// to get the value using the label instead of the attribute name:
-    /// E.g. `self.get_label_value::<f64>("slowPPT", "cap")`
-    fn get_label_value<F>(&self, label: &str, attribute: &str) -> Option<F>
-    where
-        F: FromStr,
-    {
-        let prefix = self.label_map.get(label)?;
-        let attribute = format!("{prefix}_{attribute}");
-        let value = self.device.attribute_value(attribute)?.to_str()?;
-        value.parse().ok()
-    }
-
-    /// Similar to [Hwmon::get_label_value], this method can be used to write
-    /// a value to the attribute with the given label.
-    fn set_label_value<S>(&mut self, label: &str, attribute: &str, value: S) -> io::Result<()>
-    where
-        S: ToString,
-    {
-        let prefix = self.label_map.get(label).unwrap();
-        let attribute = format!("{prefix}_{attribute}");
+    fn cached_cap(&self, label: &str) -> TDPResult<u64> {
+        let prefix = self
+            .label_map
+            .get(label)
+            .ok_or(TDPError::FeatureUnsupported)?;
         self.device
-            .set_attribute_value(attribute, value.to_string().as_str())
+            .attribute_value(format!("{prefix}_cap"))
+            .and_then(|v| v.to_str())
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or(TDPError::FeatureUnsupported)
+    }
+
+    fn write_cap(&mut self, label: &str, watts: f64) -> TDPResult<()> {
+        let prefix = self
+            .label_map
+            .get(label)
+            .ok_or(TDPError::FeatureUnsupported)?;
+        let microwatts = (watts * TDP_SCALE) as u64;
+        self.device
+            .set_attribute_value(format!("{prefix}_cap"), microwatts.to_string().as_str())?;
+        Ok(())
     }
 }
 
@@ -171,91 +162,48 @@ impl HardwareAccess for Hwmon {
     }
 }
 
-impl TDPDevice for Hwmon {
-    async fn tdp(&self) -> TDPResult<f64> {
-        let Some(value) = self.get_slow_ppt_cap::<f64>() else {
-            return Err(TDPError::FeatureUnsupported);
+impl PptControl for Hwmon {
+    fn targets(&mut self) -> &mut Targets {
+        &mut self.targets
+    }
+
+    fn read_tdp(&self, purpose: Read) -> TDPResult<f64> {
+        let slow = match self.read_cap("slowPPT") {
+            Err(TDPError::FeatureUnsupported)
+                if matches!(purpose, Read::Telemetry) && self.targets.active() =>
+            {
+                self.cached_cap("slowPPT")?
+            }
+            result => result?,
         };
-
-        // 15000000 == 15
-        Ok(value / TDP_SCALE)
+        Ok(slow as f64 / TDP_SCALE)
     }
 
-    async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
-        log::debug!("Setting TDP to: {value}");
-        if value < 1.0 {
-            log::warn!("Cowardly refusing to set TDP less than 1W");
-            return Err(TDPError::InvalidArgument(format!(
-                "Cowardly refusing to set TDP less than 1W: provided {value}W",
-            )));
-        }
-
-        // Get the current boost value before updating. We will
-        // use this value to also adjust the Fast PPT Limit. boost() returns
-        // watts, so scale it to microwatts like the other values.
-        let boost = (self.boost().await? * TDP_SCALE) as u64;
-        let slow_ppt = (value * TDP_SCALE) as u64; // 15 == 15000000
-        let fast_ppt = (value * TDP_SCALE) as u64 + boost;
-
-        self.set_slow_ppt_cap(slow_ppt)?;
-        self.set_fast_ppt_cap(fast_ppt)?;
-
-        Ok(())
-    }
-
-    async fn boost(&self) -> TDPResult<f64> {
-        let Some(slow_ppt) = self.get_slow_ppt_cap::<f64>() else {
-            return Err(TDPError::FeatureUnsupported);
+    fn read_boost(&self, purpose: Read) -> TDPResult<f64> {
+        let live = self
+            .read_cap("slowPPT")
+            .and_then(|slow| self.read_cap("fastPPT").map(|fast| (slow, fast)));
+        // zbus may read back immediately after a write while a cap is unavailable.
+        // Use the legacy cache only for telemetry, and don't mix live and cached caps.
+        let (slow, fast) = match live {
+            Err(TDPError::FeatureUnsupported)
+                if matches!(purpose, Read::Telemetry) && self.targets.active() =>
+            {
+                (self.cached_cap("slowPPT")?, self.cached_cap("fastPPT")?)
+            }
+            result => result?,
         };
-        let Some(fast_ppt) = self.get_fast_ppt_cap::<f64>() else {
-            return Err(TDPError::FeatureUnsupported);
-        };
-
-        // Boost is the difference between fastPPT and slowPPT
-        let boost = (fast_ppt - slow_ppt).max(0.0);
-
-        Ok(boost / TDP_SCALE)
+        Ok(fast.saturating_sub(slow) as f64 / TDP_SCALE)
     }
 
-    async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        log::debug!("Setting boost to: {value}");
-        if value < 0.0 {
-            log::warn!("Cowardly refusing to set TDP Boost less than 0W");
-            return Err(TDPError::InvalidArgument(format!(
-                "Cowardly refusing to set TDP Boost less than 0W: {}W provided",
-                value
-            )));
-        }
-
-        let Some(slow_ppt_raw) = self.get_slow_ppt_cap::<f64>() else {
-            return Err(TDPError::FeatureUnsupported);
-        };
-        let slow_ppt_scaled = slow_ppt_raw / TDP_SCALE;
-        let fast_ppt_scaled = slow_ppt_scaled + value;
-        let fast_ppt_raw = (fast_ppt_scaled * TDP_SCALE) as u64;
-
-        self.set_fast_ppt_cap(fast_ppt_raw)?;
-
-        Ok(())
+    fn write_base(&mut self, tdp: f64) -> TDPResult<f64> {
+        // amdgpu truncates cap writes to whole watts; use that same base for fast PPT.
+        let tdp = tdp.floor();
+        self.write_cap("slowPPT", tdp)?;
+        Ok(tdp)
     }
 
-    async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
-        Err(TDPError::FeatureUnsupported)
-    }
-
-    async fn set_thermal_throttle_limit_c(&mut self, _limit: f64) -> TDPResult<()> {
-        Err(TDPError::FeatureUnsupported)
-    }
-
-    async fn power_profile(&self) -> TDPResult<String> {
-        Err(TDPError::FeatureUnsupported)
-    }
-
-    async fn power_profiles_available(&self) -> TDPResult<Vec<String>> {
-        Err(TDPError::FeatureUnsupported)
-    }
-
-    async fn set_power_profile(&mut self, _profile: String) -> TDPResult<()> {
-        Err(TDPError::FeatureUnsupported)
+    fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
+        self.write_cap("fastPPT", tdp + boost)
     }
 }

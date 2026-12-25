@@ -67,59 +67,31 @@ impl Acpi {
         }
     }
 
-    /// Sets the power profile to the given value
-    pub async fn set_power_profile(&mut self, profile: String) -> TDPResult<()> {
-        // Get the current profile so we can check if it needs to be set.
+    /// Returns whether a profile was written.
+    pub async fn set_power_profile(&mut self, profile: String) -> TDPResult<bool> {
         let current = self.power_profile().await?;
         if current == profile {
-            return Ok(());
+            return Ok(false);
         }
-
         let valid_profiles = self.power_profiles_available().await?;
-        //TODO: This supports a legacy interface from when only RyzenAdj was supported. Once
-        //OpenGamepadUI is updated to use the new power_profiles_available methods, switch to
-        //only returning and error here.
-        if !valid_profiles.contains(&profile) {
-            log::warn!("Incompatible profile requested: {profile}. Attempting to translate to valid profile.");
+        let target = if valid_profiles.contains(&profile) {
+            profile.as_str()
+        } else {
+            // Older OpenGamepadUI clients send RyzenAdj profile names.
             match profile.as_str() {
-                "max-performance" => match fs::write(PLATFORM_PROFILE_PATH, "performance") {
-                    Ok(_) => {
-                        log::info!("Set platform perfomance profile to performance");
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        return Err(TDPError::IOError(format!(
-                            "Failed to set power profile: {e:?}"
-                        )))
-                    }
-                },
-                "power-saving" => match fs::write(PLATFORM_PROFILE_PATH, "balanced") {
-                    Ok(_) => {
-                        log::info!("Set platform perfomance profile to balanced");
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        return Err(TDPError::IOError(format!(
-                            "Failed to set power profile: {e:?}"
-                        )))
-                    }
-                },
+                "max-performance" => "performance",
+                "power-saving" => "balanced",
                 _ => {
                     return Err(TDPError::InvalidArgument(format!(
-                        "{profile} is not a valid profile for Asus WMI."
+                        "Invalid ACPI profile: {profile}"
                     )))
                 }
-            };
-        };
-
-        match fs::write(PLATFORM_PROFILE_PATH, profile.clone()) {
-            Ok(_) => {
-                log::info!("Set platform perfomance profile to {profile}");
-                Ok(())
             }
-            Err(e) => Err(TDPError::IOError(format!(
-                "Failed to set power profile: {e:?}"
-            ))),
+        };
+        if current == target {
+            return Ok(false);
         }
+        fs::write(PLATFORM_PROFILE_PATH, target)?;
+        Ok(true)
     }
 }

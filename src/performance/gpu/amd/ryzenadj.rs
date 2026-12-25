@@ -3,10 +3,9 @@ use std::error::Error;
 
 use libryzenadj::RyzenAdj;
 
-use crate::performance::gpu::{
-    platform::hardware::Hardware,
-    tdp::{HardwareAccess, TDPDevice, TDPError, TDPResult},
-};
+use super::ppt::{PptControl, Read, Targets};
+
+use crate::performance::gpu::tdp::{TDPError, TDPResult};
 
 /// Steam Deck GPU ID
 const DEV_ID_VANGOGH: &str = "163f";
@@ -14,24 +13,13 @@ const DEV_ID_SEPHIROTH: &str = "1435";
 
 /// Implementation of TDP control for AMD GPUs
 pub struct RyzenAdjTdp {
-    //pub path: String,
     pub device_id: String,
-    pub profile: String,
+    pub(super) profile: Option<String>,
     ryzenadj: RyzenAdj,
     pub unsupported_stapm_limit: f32,
-    pub unsupported_ppt_limit_fast: f32,
+    unsupported_ppt_limit_slow: f32,
     pub unsupported_thm_limit: f32,
-    // Preserve an explicit Boost write for the next TDP write. Ryzen SMU
-    // limit readback can briefly lag behind a successful write.
-    boost_target: Option<f64>,
-    // We need Hardware for the TDPDevice trait's default methods
-    hardware: Option<Hardware>,
-}
-
-impl HardwareAccess for RyzenAdjTdp {
-    fn hardware(&self) -> Option<&Hardware> {
-        self.hardware.as_ref()
-    }
+    pub(super) targets: Targets,
 }
 
 unsafe impl Sync for RyzenAdjTdp {} // implementor (RyzenAdj) may be unsafe
@@ -39,19 +27,11 @@ unsafe impl Send for RyzenAdjTdp {} // implementor (RyzenAdj) may be unsafe
 
 impl RyzenAdjTdp {
     /// Create a new TDP instance
-    pub fn new(_path: String, device_id: String) -> Result<RyzenAdjTdp, Box<dyn Error>> {
-        // Currently there is no known way to read this value
-        let profile = String::from("power-saving");
-
+    pub fn new(device_id: String) -> Result<RyzenAdjTdp, Box<dyn Error>> {
         // Set fake TDP limits for GPUs that don't support ryzenadj monitoring (e.g. Steam Deck)
         let unsupported_stapm_limit: f32 = match device_id.as_str() {
             DEV_ID_VANGOGH => 12.0,
             DEV_ID_SEPHIROTH => 12.0,
-            _ => 10.0,
-        };
-        let unsupported_ppt_limit_fast: f32 = match device_id.as_str() {
-            DEV_ID_VANGOGH => 15.0,
-            DEV_ID_SEPHIROTH => 15.0,
             _ => 10.0,
         };
         let unsupported_thm_limit: f32 = match device_id.as_str() {
@@ -61,25 +41,14 @@ impl RyzenAdjTdp {
         };
         let ryzenadj = RyzenAdj::new().map_err(|err| err.to_string())?;
 
-        // Get hardware instance for min/max TDP values
-        let hardware = match Hardware::new() {
-            Some(hardware) => {
-                log::info!("Found Hardware interface for RyzenAdj TDP control");
-                Some(hardware)
-            }
-            None => None,
-        };
-
         Ok(RyzenAdjTdp {
-            //path,
             device_id,
-            profile,
+            profile: None,
             ryzenadj,
             unsupported_stapm_limit,
-            unsupported_ppt_limit_fast,
+            unsupported_ppt_limit_slow: unsupported_stapm_limit,
             unsupported_thm_limit,
-            boost_target: None,
-            hardware,
+            targets: Targets::default(),
         })
     }
 
@@ -88,78 +57,17 @@ impl RyzenAdjTdp {
         matches!(self.device_id.as_str(), DEV_ID_VANGOGH | DEV_ID_SEPHIROTH)
     }
 
-    /// Set the current Slow PPT limit using ryzenadj
-    fn set_ppt_limit_slow(&mut self, value: u32) -> Result<(), String> {
-        log::debug!("Setting slow ppt limit to {}", value);
-        match self.ryzenadj.set_slow_limit(value) {
-            Ok(x) => Ok(x),
-            Err(e) => {
-                let err = format!("Failed to set slow ppt limit: {}", e);
-                log::error!("{}", err);
-                Err(err)
-            }
-        }
-    }
-
     // Get the PPT slow limit
     fn get_ppt_limit_slow(&self) -> Result<f32, String> {
         log::debug!("Getting ppt slow limit");
-
-        if let Err(e) = self.ryzenadj.refresh() {
-            log::error!("Failed to refresh ryzenadj: {}", e);
+        if self.is_unsupported_gpu() {
+            return Ok(self.unsupported_ppt_limit_slow);
         }
 
         match self.ryzenadj.get_slow_limit() {
             Ok(x) => Ok(x),
             Err(e) => {
                 let err = format!("Failed to get ppt slow limit: {}", e);
-                log::error!("{}", err);
-                Err(err)
-            }
-        }
-    }
-
-    /// Set the current Fast PPT limit using ryzenadj
-    fn set_ppt_limit_fast(&mut self, value: u32) -> Result<(), String> {
-        log::debug!("Setting fast ppt limit to {}", value);
-        match self.ryzenadj.set_fast_limit(value) {
-            Ok(x) => {
-                // Save the new value for APU's that can't read this attribute.
-                if self.is_unsupported_gpu() {
-                    self.unsupported_ppt_limit_fast = value as f32;
-                }
-                Ok(x)
-            }
-            Err(e) => {
-                let err = format!("Failed to set fast ppt limit: {}", e);
-                log::error!("{}", err);
-                Err(err)
-            }
-        }
-    }
-
-    /// Get the PPT fast limit
-    fn _get_ppt_limit_fast(&self) -> Result<f32, String> {
-        log::debug!("Getting ppt fast limit");
-
-        // Return what we last set the value to for APU's that can't read this
-        // attribute.
-        if self.is_unsupported_gpu() {
-            return Ok(self.unsupported_ppt_limit_fast);
-        }
-
-        if let Err(e) = self.ryzenadj.refresh() {
-            log::error!("Failed to refresh ryzenadj: {}", e);
-        }
-
-        // Get the fast limit from ryzenadj
-        match self.ryzenadj.get_fast_limit() {
-            Ok(x) => {
-                log::debug!("Got fast limit: {}", x);
-                Ok(x)
-            }
-            Err(e) => {
-                let err = format!("Failed to get ppt fast limit: {}", e);
                 log::error!("{}", err);
                 Err(err)
             }
@@ -174,7 +82,7 @@ impl RyzenAdjTdp {
                 log::debug!("Set stapm limit to {}", value);
                 // Save the new value for APU's that can't read this attribute.
                 if self.is_unsupported_gpu() {
-                    self.unsupported_stapm_limit = value as f32;
+                    self.unsupported_stapm_limit = value as f32 / 1000.0;
                 }
                 Ok(x)
             }
@@ -187,7 +95,7 @@ impl RyzenAdjTdp {
     }
 
     /// Returns the current TDP value using ryzenadj
-    fn get_stapm_limit(&self) -> Result<f32, String> {
+    fn get_stapm_limit(&self, purpose: Read) -> Result<f32, String> {
         log::debug!("Getting stapm limit");
 
         // Return what we last set the value to for APU's that can't read this
@@ -196,11 +104,14 @@ impl RyzenAdjTdp {
             return Ok(self.unsupported_stapm_limit);
         }
 
-        if let Err(e) = self.ryzenadj.refresh() {
-            log::error!("Failed to refresh ryzenadj: {}", e);
+        if let Err(err) = self.ryzenadj.refresh() {
+            // zbus may reread a property to notify clients after a successful
+            // write. Keep telemetry best-effort, but never program from a failed refresh.
+            match purpose {
+                Read::Telemetry => log::warn!("Failed to refresh RyzenAdj telemetry: {err}"),
+                Read::ForWrite => return Err(err.to_string()),
+            }
         }
-
-        // Get the value from ryzenadj
         match self.ryzenadj.get_stapm_limit() {
             Ok(x) => {
                 log::debug!("Got stapm limit: {}", x);
@@ -260,15 +171,11 @@ impl RyzenAdjTdp {
     }
 
     /// Set the power profile to the given profile
-    fn set_power_profile(&self, profile: String) -> Result<(), String> {
+    fn apply_profile(ryzenadj: &RyzenAdj, profile: &str) -> Result<(), String> {
         log::debug!("Setting power profile");
-        match profile.as_str() {
-            "power-saving" => self
-                .ryzenadj
-                .set_power_saving()
-                .map_err(|err| err.to_string()),
-            "max-performance" => self
-                .ryzenadj
+        match profile {
+            "power-saving" => ryzenadj.set_power_saving().map_err(|err| err.to_string()),
+            "max-performance" => ryzenadj
                 .set_max_performance()
                 .map_err(|err| err.to_string()),
             _ => Err(String::from(
@@ -278,131 +185,102 @@ impl RyzenAdjTdp {
     }
 }
 
-impl TDPDevice for RyzenAdjTdp {
-    async fn tdp(&self) -> TDPResult<f64> {
-        // Get the current stapm limit from ryzenadj
-        match RyzenAdjTdp::get_stapm_limit(self) {
-            Ok(result) => Ok(result.into()),
-            Err(err) => Err(TDPError::FailedOperation(err.to_string())),
-        }
+impl PptControl for RyzenAdjTdp {
+    fn targets(&mut self) -> &mut Targets {
+        &mut self.targets
     }
 
-    async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
-        log::debug!("Setting TDP to: {}", value);
-        if value < 1.0 {
-            log::warn!("Cowardly refusing to set TDP less than 1W");
-            return Err(TDPError::InvalidArgument(format!(
-                "Cowardly refusing to set TDP less than 1W: provided {}W",
-                value
+    fn read_tdp(&self, purpose: Read) -> TDPResult<f64> {
+        let watts = self
+            .get_stapm_limit(purpose)
+            .map_err(TDPError::FailedOperation)?;
+        Ok((f64::from(watts) * 1000.0).round() / 1000.0)
+    }
+
+    fn read_boost(&self, purpose: Read) -> TDPResult<f64> {
+        // Use one SMU snapshot for both readings. A second refresh between
+        // them can turn a change in TDP into an apparent change in boost.
+        let tdp = self.read_tdp(purpose)?;
+        if !tdp.is_finite() || tdp < 1.0 {
+            return Err(TDPError::FailedOperation(format!(
+                "Invalid STAPM readback: {tdp} W"
             )));
         }
+        let slow = self
+            .get_ppt_limit_slow()
+            .map_err(TDPError::FailedOperation)? as f64;
+        Ok(((slow - tdp) * 1000.0).round().max(0.0) / 1000.0)
+    }
 
-        // Get the current boost value before updating the STAPM limit. We use
-        // it to keep the slow and fast PPT targets consistent with the request.
-        let boost = match self.boost_target.take() {
-            Some(boost) => boost,
-            None => match self.boost().await {
-                Ok(boost) => boost,
-                Err(e) => return Err(e),
+    fn write_base(&mut self, tdp: f64) -> TDPResult<f64> {
+        let milliwatts = (tdp * 1000.0).round() as u32;
+        self.set_stapm_limit(milliwatts)
+            .map_err(TDPError::FailedOperation)?;
+        Ok(f64::from(milliwatts) / 1000.0)
+    }
+
+    fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
+        let unmonitored = self.is_unsupported_gpu();
+        write_ppt_limits(
+            &mut self.targets,
+            tdp,
+            boost,
+            |slow| {
+                self.ryzenadj.set_slow_limit(slow).map_err(|err| {
+                    TDPError::FailedOperation(format!("Failed to set slow PPT: {err}"))
+                })?;
+                if unmonitored {
+                    self.unsupported_ppt_limit_slow = slow as f32 / 1000.0;
+                }
+                Ok(())
             },
-        };
-
-        // Compute PPT limits from the requested TDP. Firmware may clamp STAPM
-        // to a lower value, so using STAPM readback after the write would also
-        // lower the slow/fast PPT targets.
-        let limit: u32 = (value * 1000.0) as u32;
-        let (slow_ppt_limit, fast_ppt_limit) = ppt_limits(value, boost);
-
-        // Update STAPM and the slow/fast PPT limits as one logical operation.
-        RyzenAdjTdp::set_stapm_limit(self, limit).map_err(TDPError::FailedOperation)?;
-        RyzenAdjTdp::set_ppt_limit_slow(self, slow_ppt_limit).map_err(TDPError::FailedOperation)?;
-        RyzenAdjTdp::set_ppt_limit_fast(self, fast_ppt_limit).map_err(TDPError::FailedOperation)?;
-
-        Ok(())
+            |fast| {
+                self.ryzenadj.set_fast_limit(fast).map_err(|err| {
+                    TDPError::FailedOperation(format!("Failed to set fast PPT: {err}"))
+                })
+            },
+        )
     }
+}
 
-    async fn boost(&self) -> TDPResult<f64> {
-        let slow_ppt_limit =
-            RyzenAdjTdp::get_ppt_limit_slow(self).map_err(TDPError::FailedOperation)? as f64;
-        let stapm_limit =
-            RyzenAdjTdp::get_stapm_limit(self).map_err(TDPError::FailedOperation)? as f64;
+pub(super) fn write_ppt_limits(
+    targets: &mut Targets,
+    tdp: f64,
+    boost: f64,
+    write_slow: impl FnOnce(u32) -> TDPResult<()>,
+    write_fast: impl FnOnce(u32) -> TDPResult<()>,
+) -> TDPResult<()> {
+    let (slow, fast) = ppt_limits(tdp, boost);
+    write_slow(slow)?;
+    targets.partial(boost);
+    write_fast(fast)
+}
 
-        // TODO: Is this a bug in ryzenadj? Sometimes it is ~0
-        if slow_ppt_limit < 1.0 {
-            log::warn!("Got a slow limit less than 1. Setting boost to 0");
-            return Ok(0.0);
-        }
-
-        let boost = slow_ppt_limit - stapm_limit;
-        Ok(boost)
-    }
-
-    async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        log::debug!("Setting boost to: {}", value);
-        if value < 0.0 {
-            log::warn!("Cowardly refusing to set TDP Boost less than 0W");
-            return Err(TDPError::InvalidArgument(format!(
-                "Cowardly refusing to set TDP Boost less than 0W: {}W provided",
-                value
-            )));
-        }
-
-        // Get the STAPM Limit so we can calculate what S/FPPT limits to set.
-        let stapm_limit =
-            RyzenAdjTdp::get_stapm_limit(self).map_err(TDPError::FailedOperation)? as f64;
-
-        let (slow_ppt_limit, fast_ppt_limit) = ppt_limits(stapm_limit, value);
-
-        // Set the new slow PPT limit
-        RyzenAdjTdp::set_ppt_limit_slow(self, slow_ppt_limit).map_err(TDPError::FailedOperation)?;
-
-        // Set the new fast PPT limit
-        RyzenAdjTdp::set_ppt_limit_fast(self, fast_ppt_limit).map_err(TDPError::FailedOperation)?;
-
-        // The SMU may not report the new limits immediately. Retain the
-        // caller's exact value for a following TDP write instead of deriving
-        // it from potentially stale slow-PPT and STAPM readback.
-        self.boost_target = Some(value);
-
-        Ok(())
-    }
-
-    async fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
+impl RyzenAdjTdp {
+    pub(super) fn thermal_throttle_limit_c(&self) -> TDPResult<f64> {
         let limit = RyzenAdjTdp::get_thm_limit(self)
             .map_err(|err| TDPError::FailedOperation(err.to_string()))?;
         Ok(limit.into())
     }
 
-    async fn set_thermal_throttle_limit_c(&mut self, limit: f64) -> TDPResult<()> {
+    pub(super) fn set_thermal_throttle_limit_c(&mut self, limit: f64) -> TDPResult<()> {
         log::debug!("Setting thermal throttle limit to: {}", limit);
         let limit = limit as u32;
         RyzenAdjTdp::set_thm_limit(self, limit)
             .map_err(|err| TDPError::FailedOperation(err.to_string()))
     }
 
-    async fn power_profile(&self) -> TDPResult<String> {
-        Ok(self.profile.clone())
-    }
-
-    async fn set_power_profile(&mut self, profile: String) -> TDPResult<()> {
-        log::debug!("Setting power profile to: {}", profile);
-        RyzenAdjTdp::set_power_profile(self, profile.clone())
-            .map_err(|err| TDPError::FailedOperation(err.to_string()))?;
-        self.profile = profile;
-        Ok(())
-    }
-
-    async fn power_profiles_available(&self) -> TDPResult<Vec<String>> {
-        Ok(vec![
-            "max-performance".to_string(),
-            "power-saving".to_string(),
-        ])
+    pub(super) fn set_power_profile(&mut self, profile: String) -> TDPResult<bool> {
+        self.targets
+            .change_profile(&mut self.profile, profile, |name| {
+                Self::apply_profile(&self.ryzenadj, name).map_err(TDPError::FailedOperation)
+            })
     }
 }
 
 fn ppt_limits(stapm_limit_watts: f64, boost_watts: f64) -> (u32, u32) {
     let boosted_limit_watts = stapm_limit_watts + boost_watts;
-    let slow_ppt_limit = (boosted_limit_watts * 1000.0) as u32;
+    let slow_ppt_limit = (boosted_limit_watts * 1000.0).round() as u32;
 
     // With no boost allowance, fast PPT must not exceed the requested TDP.
     // This also matches RyzenAdj-based controllers that apply a strict limit
