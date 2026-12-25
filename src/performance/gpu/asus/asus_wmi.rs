@@ -27,29 +27,37 @@ fn read_error(err: PlatformError) -> TDPError {
     }
 }
 
-/// False permits fallback only when the controls were unavailable before either write.
+/// Only a missing pre-write control permits fallback. Once SPL changes, the
+/// difference between SPL and SPPT is unreliable until boost is restored.
 async fn try_write_spl<F: std::future::Future<Output = TDPResult<()>>>(
-    allowance: TDPResult<f64>,
+    retry: &mut Option<f64>,
+    allowance: impl std::future::Future<Output = TDPResult<f64>>,
     write_spl: impl FnOnce() -> TDPResult<()>,
     restore_boost: impl FnOnce(f64) -> F,
 ) -> TDPResult<bool> {
-    let boost = match allowance {
-        Err(TDPError::FeatureUnsupported) => return Ok(false),
-        result => result?,
+    let boost = match *retry {
+        Some(boost) => boost,
+        None => match allowance.await {
+            Err(TDPError::FeatureUnsupported) => return Ok(false),
+            result => result?,
+        },
     };
     write_spl()?;
+    *retry = Some(boost);
     restore_boost(boost).await.map_err(|err| {
         TDPError::FailedOperation(format!("SPL changed, but restoring boost failed: {err:?}"))
     })?;
+    *retry = None;
     Ok(true)
 }
 
 /// Implementation of asus-wmi sysfs
 /// See https://www.kernel.org/doc/html/v6.8-rc4/admin-guide/abi-testing.html#abi-sys-devices-platform-platform-ppt-apu-sppt
 pub struct AsusWmi {
+    retry_boost: Option<f64>,
     attributes: FirmwareAttributes,
     platform: RogPlatform,
-    pub has_limits: bool,
+    has_limits: bool,
 }
 
 impl AsusWmi {
@@ -64,6 +72,7 @@ impl AsusWmi {
                     && (attributes.ppt_platform_sppt().is_some()
                         || platform.has_ppt_platform_sppt());
                 Some(Self {
+                    retry_boost: None,
                     attributes,
                     platform,
                     has_limits,
@@ -89,7 +98,7 @@ impl AsusWmi {
         }
     }
 
-    pub async fn try_set_tdp(&self, value: f64) -> TDPResult<bool> {
+    pub async fn try_set_tdp(&mut self, value: f64) -> TDPResult<bool> {
         if !value.is_finite() || value < 1.0 {
             return Err(TDPError::InvalidArgument(
                 "TDP must be finite and at least 1 W".to_string(),
@@ -99,12 +108,16 @@ impl AsusWmi {
             return Ok(false);
         }
 
-        try_write_spl(
-            self.boost().await,
+        let mut retry = self.retry_boost;
+        let result = try_write_spl(
+            &mut retry,
+            self.boost(),
             || self.set_spl(value),
-            |boost| self.set_boost(boost),
+            |boost| self.write_boost(boost),
         )
-        .await
+        .await;
+        self.retry_boost = retry;
+        result
     }
 
     fn set_spl(&self, value: f64) -> TDPResult<()> {
@@ -151,8 +164,21 @@ impl AsusWmi {
         Ok(boost)
     }
 
-    /// Sets SPPT and FPPT to the current STAPM plus the given value
-    pub async fn set_boost(&self, value: f64) -> TDPResult<()> {
+    pub async fn try_set_boost(&mut self, value: f64) -> TDPResult<bool> {
+        if !self.has_limits {
+            return Ok(false);
+        }
+        match self.write_boost(value).await {
+            Ok(()) => {
+                self.retry_boost = None;
+                Ok(true)
+            }
+            Err(TDPError::FeatureUnsupported) if self.retry_boost.is_none() => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_boost(&self, value: f64) -> TDPResult<()> {
         let stapm = self.tdp().await?;
         if !(1.0..=u8::MAX as f64).contains(&(stapm + value)) {
             return Err(TDPError::InvalidArgument(
@@ -186,42 +212,58 @@ impl AsusWmi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::ready;
+    use std::{cell::Cell, future::ready};
 
     #[tokio::test]
-    async fn missing_sppt_allows_fallback_but_losing_it_after_spl_does_not() {
-        let missing = || read_error(PlatformError::Io(std::io::ErrorKind::NotFound.into()));
-        let mut spl = 15;
-        for allowance in [
-            Err(read_error(PlatformError::AttrNotFound(
-                "ppt_platform_sppt".into(),
-            ))),
-            Err(missing()),
-            Err(read_error(PlatformError::Udev(
+    async fn missing_controls_allow_fallback_before_either_write() {
+        for error in [
+            PlatformError::AttrNotFound("ppt_platform_sppt".into()),
+            PlatformError::Io(std::io::ErrorKind::NotFound.into()),
+            PlatformError::Udev(
                 "asus-nb-wmi".into(),
                 std::io::Error::from_raw_os_error(libc::ENODEV),
-            ))),
-            Ok(5.0),
+            ),
         ] {
-            let available = allowance.is_ok();
             let result = try_write_spl(
-                allowance,
+                &mut None,
+                ready(Err(read_error(error))),
+                || unreachable!(),
+                |_| ready(Ok(())),
+            )
+            .await;
+            assert!(matches!(result, Ok(false)));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_partial_spl_write_preserves_the_original_boost() {
+        let spl = Cell::new(25.0);
+        let sppt = Cell::new(30.0);
+        let mut retry = None;
+        for fail in [true, false] {
+            let result = try_write_spl(
+                &mut retry,
+                async { Ok(sppt.get() - spl.get()) },
                 || {
-                    spl = 18;
+                    spl.set(15.0);
                     Ok(())
                 },
                 |boost| {
-                    assert_eq!(boost, 5.0);
-                    ready(Err(missing()))
+                    if fail {
+                        return ready(Err(TDPError::FeatureUnsupported));
+                    }
+                    sppt.set(spl.get() + boost);
+                    ready(Ok(()))
                 },
             )
             .await;
-            if available {
+            if fail {
                 assert!(matches!(result, Err(TDPError::FailedOperation(_))));
-                assert_eq!(spl, 18);
+                assert_eq!((spl.get(), sppt.get()), (15.0, 30.0));
             } else {
-                assert!(matches!(result, Ok(false)));
-                assert_eq!(spl, 15);
+                assert!(result.unwrap());
+                assert_eq!((spl.get(), sppt.get()), (15.0, 20.0));
+                assert!(retry.is_none());
             }
         }
     }
