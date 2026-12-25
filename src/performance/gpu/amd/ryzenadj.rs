@@ -14,7 +14,7 @@ const DEV_ID_SEPHIROTH: &str = "1435";
 /// Implementation of TDP control for AMD GPUs
 pub struct RyzenAdjTdp {
     pub device_id: String,
-    pub profile: String,
+    pub(super) profile: Option<String>,
     ryzenadj: RyzenAdj,
     pub unsupported_stapm_limit: f32,
     unsupported_ppt_limit_slow: f32,
@@ -28,9 +28,6 @@ unsafe impl Send for RyzenAdjTdp {} // implementor (RyzenAdj) may be unsafe
 impl RyzenAdjTdp {
     /// Create a new TDP instance
     pub fn new(device_id: String) -> Result<RyzenAdjTdp, Box<dyn Error>> {
-        // Currently there is no known way to read this value
-        let profile = String::from("power-saving");
-
         // Set fake TDP limits for GPUs that don't support ryzenadj monitoring (e.g. Steam Deck)
         let unsupported_stapm_limit: f32 = match device_id.as_str() {
             DEV_ID_VANGOGH => 12.0,
@@ -46,7 +43,7 @@ impl RyzenAdjTdp {
 
         Ok(RyzenAdjTdp {
             device_id,
-            profile,
+            profile: None,
             ryzenadj,
             unsupported_stapm_limit,
             unsupported_ppt_limit_slow: unsupported_stapm_limit,
@@ -174,15 +171,11 @@ impl RyzenAdjTdp {
     }
 
     /// Set the power profile to the given profile
-    fn apply_profile(&self, profile: &str) -> Result<(), String> {
+    fn apply_profile(ryzenadj: &RyzenAdj, profile: &str) -> Result<(), String> {
         log::debug!("Setting power profile");
         match profile {
-            "power-saving" => self
-                .ryzenadj
-                .set_power_saving()
-                .map_err(|err| err.to_string()),
-            "max-performance" => self
-                .ryzenadj
+            "power-saving" => ryzenadj.set_power_saving().map_err(|err| err.to_string()),
+            "max-performance" => ryzenadj
                 .set_max_performance()
                 .map_err(|err| err.to_string()),
             _ => Err(String::from(
@@ -277,11 +270,11 @@ impl RyzenAdjTdp {
             .map_err(|err| TDPError::FailedOperation(err.to_string()))
     }
 
-    pub(super) fn set_power_profile(&mut self, profile: String) -> TDPResult<()> {
-        self.apply_profile(&profile)
-            .map_err(TDPError::FailedOperation)?;
-        self.profile = profile;
-        Ok(())
+    pub(super) fn set_power_profile(&mut self, profile: String) -> TDPResult<bool> {
+        self.targets
+            .change_profile(&mut self.profile, profile, |name| {
+                Self::apply_profile(&self.ryzenadj, name).map_err(TDPError::FailedOperation)
+            })
     }
 }
 

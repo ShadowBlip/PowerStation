@@ -89,27 +89,7 @@ impl Hwmon {
         Ok(hwmon)
     }
 
-    /// Returns the detected TDP limits
-    fn get_limits(device: &Device, label_map: &HashMap<String, String>) -> Option<Hardware> {
-        let prefix = label_map.get("fastPPT")?;
-
-        let cap_max = format!("{prefix}_cap_max");
-        let max_value = device.attribute_value(cap_max)?.to_str()?;
-        let max_value: f64 = max_value.parse().ok()?;
-        let cap_min = format!("{prefix}_cap_min");
-        let min_value = device.attribute_value(cap_min)?.to_str()?;
-        let min_value: f64 = min_value.parse().ok()?;
-
-        let hardware = Hardware {
-            min_tdp: (min_value / TDP_SCALE),
-            max_tdp: (max_value / TDP_SCALE),
-            max_boost: 0.0,
-        };
-
-        Some(hardware)
-    }
-
-    fn read_cap(&self, label: &str) -> TDPResult<u64> {
+    pub(super) fn read_cap(&self, label: &str) -> TDPResult<u64> {
         let prefix = self
             .label_map
             .get(label)
@@ -130,6 +110,26 @@ impl Hwmon {
         value
             .parse()
             .map_err(|e| TDPError::IOError(format!("{}: {e}", path.display())))
+    }
+
+    /// Returns the detected TDP limits
+    fn get_limits(device: &Device, label_map: &HashMap<String, String>) -> Option<Hardware> {
+        let prefix = label_map.get("fastPPT")?;
+
+        let cap_max = format!("{prefix}_cap_max");
+        let max_value = device.attribute_value(cap_max)?.to_str()?;
+        let max_value: f64 = max_value.parse().ok()?;
+        let cap_min = format!("{prefix}_cap_min");
+        let min_value = device.attribute_value(cap_min)?.to_str()?;
+        let min_value: f64 = min_value.parse().ok()?;
+
+        let hardware = Hardware {
+            min_tdp: (min_value / TDP_SCALE),
+            max_tdp: (max_value / TDP_SCALE),
+            max_boost: 0.0,
+        };
+
+        Some(hardware)
     }
 
     fn cached_cap(&self, label: &str) -> TDPResult<u64> {
@@ -205,14 +205,5 @@ impl PptControl for Hwmon {
 
     fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()> {
         self.write_cap("fastPPT", tdp + boost)
-    }
-}
-
-impl Hwmon {
-    pub(super) fn set_boost(&mut self, value: f64) -> TDPResult<()> {
-        if !self.targets.active() {
-            self.read_cap("fastPPT")?;
-        }
-        self.change_boost(value)
     }
 }

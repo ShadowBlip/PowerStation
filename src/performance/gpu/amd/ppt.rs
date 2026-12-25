@@ -23,6 +23,22 @@ impl Targets {
         self.boost = Boost::Partial(boost);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub fn change_profile(
+        &mut self,
+        known: &mut Option<String>,
+        requested: String,
+        apply: impl FnOnce(&str) -> TDPResult<()>,
+    ) -> TDPResult<bool> {
+        if known.as_ref() == Some(&requested) {
+            return Ok(false);
+        }
+        apply(&requested)?;
+        *known = Some(requested);
+        self.reset();
+        Ok(true)
+    }
+
     pub fn reset(&mut self) {
         // A profile change doesn't prove a partial write was repaired.
         if !matches!(self.boost, Boost::Partial(_)) {
@@ -42,6 +58,23 @@ pub(super) trait PptControl {
     fn read_boost(&self, purpose: Read) -> TDPResult<f64>;
     fn write_base(&mut self, tdp: f64) -> TDPResult<f64>;
     fn write_burst(&mut self, tdp: f64, boost: f64) -> TDPResult<()>;
+
+    fn pins_limits(&mut self) -> bool {
+        self.targets().active()
+    }
+
+    async fn tdp(&self) -> TDPResult<f64> {
+        self.read_tdp(Read::Telemetry)
+    }
+    async fn boost(&self) -> TDPResult<f64> {
+        self.read_boost(Read::Telemetry)
+    }
+    async fn set_tdp(&mut self, value: f64) -> TDPResult<()> {
+        self.change_tdp(value)
+    }
+    async fn set_boost(&mut self, value: f64) -> TDPResult<()> {
+        self.change_boost(value)
+    }
 
     fn change_tdp(&mut self, tdp: f64) -> TDPResult<()> {
         if !tdp.is_finite() || tdp < 1.0 {
@@ -234,6 +267,25 @@ mod tests {
         assert!(!d.targets.active());
         d.change_tdp(15.0).unwrap();
         assert_eq!(d.burst, Some((15.0, 5.0)));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn reselecting_a_known_profile_does_not_undo_a_tdp_reduction() {
+        let mut known = None;
+        let profile = "power-saving";
+        let mut d = Device::new(55.0, 5.0);
+        assert!(d
+            .targets
+            .change_profile(&mut known, profile.into(), |_| Ok(()))
+            .unwrap());
+        d.change_tdp(20.0).unwrap();
+        assert!(!d
+            .targets
+            .change_profile(&mut known, profile.into(), |_| unreachable!())
+            .unwrap());
+        d.change_boost(0.0).unwrap();
+        assert_eq!(d.burst, Some((20.0, 0.0)));
     }
 
     #[cfg(target_arch = "x86_64")]

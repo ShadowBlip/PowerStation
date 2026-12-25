@@ -27,28 +27,37 @@ fn read_error(err: PlatformError) -> TDPError {
     }
 }
 
-/// False permits fallback only when the controls were unavailable before either write.
+/// Only a missing pre-write control permits fallback. Once SPL changes, the
+/// difference between SPL and SPPT is unreliable until boost is restored.
 async fn try_write_spl<F: std::future::Future<Output = TDPResult<()>>>(
-    allowance: TDPResult<f64>,
+    retry: &mut Option<f64>,
+    allowance: impl std::future::Future<Output = TDPResult<f64>>,
     write_spl: impl FnOnce() -> TDPResult<()>,
     restore_boost: impl FnOnce(f64) -> F,
 ) -> TDPResult<bool> {
-    let boost = match allowance {
-        Err(TDPError::FeatureUnsupported) => return Ok(false),
-        result => result?,
+    let boost = match *retry {
+        Some(boost) => boost,
+        None => match allowance.await {
+            Err(TDPError::FeatureUnsupported) => return Ok(false),
+            result => result?,
+        },
     };
     write_spl()?;
+    *retry = Some(boost);
     restore_boost(boost).await.map_err(|err| {
         TDPError::FailedOperation(format!("SPL changed, but restoring boost failed: {err:?}"))
     })?;
+    *retry = None;
     Ok(true)
 }
 
 /// Implementation of asus-wmi sysfs
 /// See https://www.kernel.org/doc/html/v6.8-rc4/admin-guide/abi-testing.html#abi-sys-devices-platform-platform-ppt-apu-sppt
 pub struct AsusWmi {
+    retry_boost: Option<f64>,
     attributes: FirmwareAttributes,
     platform: RogPlatform,
+    has_limits: bool,
 }
 
 impl AsusWmi {
@@ -58,9 +67,15 @@ impl AsusWmi {
             Ok(platform) => {
                 log::info!("Module asus-wmi found");
                 let attributes = FirmwareAttributes::new();
+                // Legacy probes enumerate sysfs attributes. Cache support, not wattages.
+                let has_limits = (attributes.ppt_pl1_spl().is_some() || platform.has_ppt_pl1_spl())
+                    && (attributes.ppt_platform_sppt().is_some()
+                        || platform.has_ppt_platform_sppt());
                 Some(Self {
+                    retry_boost: None,
                     attributes,
                     platform,
+                    has_limits,
                 })
             }
             Err(err) => {
@@ -83,19 +98,26 @@ impl AsusWmi {
         }
     }
 
-    pub async fn try_set_tdp(&self, value: f64) -> TDPResult<bool> {
+    pub async fn try_set_tdp(&mut self, value: f64) -> TDPResult<bool> {
         if !value.is_finite() || value < 1.0 {
             return Err(TDPError::InvalidArgument(
                 "TDP must be finite and at least 1 W".to_string(),
             ));
         }
+        if !self.has_limits {
+            return Ok(false);
+        }
 
-        try_write_spl(
-            self.boost().await,
+        let mut retry = self.retry_boost;
+        let result = try_write_spl(
+            &mut retry,
+            self.boost(),
             || self.set_spl(value),
-            |boost| self.set_boost(boost),
+            |boost| self.write_boost(boost),
         )
-        .await
+        .await;
+        self.retry_boost = retry;
+        result
     }
 
     fn set_spl(&self, value: f64) -> TDPResult<()> {
@@ -142,8 +164,21 @@ impl AsusWmi {
         Ok(boost)
     }
 
-    /// Sets SPPT and FPPT to the current STAPM plus the given value
-    pub async fn set_boost(&self, value: f64) -> TDPResult<()> {
+    pub async fn try_set_boost(&mut self, value: f64) -> TDPResult<bool> {
+        if !self.has_limits {
+            return Ok(false);
+        }
+        match self.write_boost(value).await {
+            Ok(()) => {
+                self.retry_boost = None;
+                Ok(true)
+            }
+            Err(TDPError::FeatureUnsupported) if self.retry_boost.is_none() => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_boost(&self, value: f64) -> TDPResult<()> {
         let stapm = self.tdp().await?;
         if !(1.0..=u8::MAX as f64).contains(&(stapm + value)) {
             return Err(TDPError::InvalidArgument(
